@@ -67,7 +67,6 @@ class PlaybackTransitionGuardsTest {
     fun `shuffle acknowledgement requires generation revision exact active IDs and echoed order`() {
         val pending = PendingShuffleActivation(
             generation = 4,
-            baseRevision = 9,
             activationRevision = 10,
             canonicalIds = listOf("a", "b", "c"),
             orderIds = listOf("c", "a", "b"),
@@ -77,28 +76,25 @@ class PlaybackTransitionGuardsTest {
         )
         val acknowledgement = ShuffleAcknowledgement(10, listOf("c", "a", "b"))
 
-        assertTrue(pending.accepts(acknowledgement, 4, 9, listOf("a", "b", "c")))
-        assertFalse(pending.accepts(acknowledgement, 5, 9, listOf("a", "b", "c")))
-        assertFalse(pending.accepts(acknowledgement, 4, 10, listOf("a", "b", "c")))
-        assertFalse(pending.accepts(acknowledgement, 4, 9, listOf("a", "b", "c", "d")))
-        assertFalse(pending.accepts(ShuffleAcknowledgement(11, acknowledgement.orderIds), 4, 9, pending.canonicalIds))
-        assertFalse(pending.accepts(ShuffleAcknowledgement(10, listOf("a", "b", "c")), 4, 9, pending.canonicalIds))
+        assertTrue(pending.accepts(acknowledgement, 4, listOf("a", "b", "c")))
+        assertFalse(pending.accepts(acknowledgement, 5, listOf("a", "b", "c")))
+        assertFalse(pending.accepts(acknowledgement, 4, listOf("a", "b", "c", "d")))
+        assertFalse(pending.accepts(ShuffleAcknowledgement(11, acknowledgement.orderIds), 4, pending.canonicalIds))
+        assertFalse(pending.accepts(ShuffleAcknowledgement(10, listOf("a", "b", "c")), 4, pending.canonicalIds))
     }
 
     @Test
     fun `queue mutation during shuffle acknowledgement makes the old activation stale`() {
         val old = pendingShuffle(
-            baseRevision = 20,
             activationRevision = 21,
             canonical = listOf("a", "b"),
             order = listOf("b", "a"),
         )
         val oldAck = ShuffleAcknowledgement(21, listOf("b", "a"))
 
-        assertFalse(old.accepts(oldAck, 3, 20, listOf("a", "b", "c")))
+        assertFalse(old.accepts(oldAck, 3, listOf("a", "b", "c")))
 
         val reapplied = pendingShuffle(
-            baseRevision = 21,
             activationRevision = 22,
             canonical = listOf("a", "b", "c"),
             order = listOf("b", "c", "a"),
@@ -107,7 +103,22 @@ class PlaybackTransitionGuardsTest {
             reapplied.accepts(
                 ShuffleAcknowledgement(22, listOf("b", "c", "a")),
                 currentGeneration = 3,
-                currentRevision = 21,
+                currentCanonicalIds = listOf("a", "b", "c"),
+            ),
+        )
+    }
+
+    @Test
+    fun `shuffle acknowledgement ignores non-structural revision bumps when queue is unchanged`() {
+        val pending = pendingShuffle(
+            activationRevision = 22,
+            canonical = listOf("a", "b", "c"),
+            order = listOf("b", "c", "a"),
+        )
+        assertTrue(
+            pending.accepts(
+                ShuffleAcknowledgement(22, listOf("b", "c", "a")),
+                currentGeneration = 3,
                 currentCanonicalIds = listOf("a", "b", "c"),
             ),
         )
@@ -220,13 +231,11 @@ class PlaybackTransitionGuardsTest {
     }
 
     private fun pendingShuffle(
-        baseRevision: Long,
         activationRevision: Long,
         canonical: List<String>,
         order: List<String>,
     ) = PendingShuffleActivation(
         generation = 3,
-        baseRevision = baseRevision,
         activationRevision = activationRevision,
         canonicalIds = canonical,
         orderIds = order,

@@ -15,6 +15,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
@@ -46,10 +47,12 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -90,6 +93,7 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -123,6 +127,7 @@ import com.fnmusic.tv.core.model.Page
 import com.fnmusic.tv.core.model.PlayerStyle
 import com.fnmusic.tv.core.model.Playlist
 import com.fnmusic.tv.core.model.Track
+import com.fnmusic.tv.core.model.preferences.AutoScreenOffTimeout
 import com.fnmusic.tv.core.model.playback.QueueSource
 import com.fnmusic.tv.core.model.playback.QueueKind
 import com.fnmusic.tv.core.model.playback.PlayMode
@@ -242,6 +247,7 @@ internal fun ImmersivePlayer(
     playback: PlaybackUiState,
     visualContinuity: PlayerVisualContinuity,
     onExitRoam: () -> Unit,
+    onBack: () -> Unit = {},
 ) {
     val preferences by container.appPreferences.state.collectAsStateWithLifecycle()
     val nowPlayingPresentation by container.nowPlayingPresenter.state.collectAsStateWithLifecycle()
@@ -278,6 +284,12 @@ internal fun ImmersivePlayer(
     val exitRoamFocus = remember { FocusRequester() }
     val statusRetryFocus = remember { FocusRequester() }
     val context = LocalContext.current
+    val view = LocalView.current
+    val keepScreenOn = preferences.autoScreenOffTimeout == AutoScreenOffTimeout.Never && playback.isPlaying
+    DisposableEffect(view, keepScreenOn) {
+        view.keepScreenOn = keepScreenOn
+        onDispose { view.keepScreenOn = false }
+    }
     val roaming = playback.queueKind == QueueKind.Roam
     val playbackProgress = container.playbackController.progress.collectAsStateWithLifecycle()
     val actionScope = rememberCoroutineScope()
@@ -317,13 +329,9 @@ internal fun ImmersivePlayer(
         presentationError = presentation.retryableFailure,
         canRetryPresentation = presentation.canRetry,
         playbackError = playback.error?.displayName,
+        errorAutoAdvanceSeconds = playback.errorAutoAdvanceSeconds,
     )?.retry != null
-    LaunchedEffect(interactionEpoch, controlsVisible, queueVisible) {
-        if (controlsVisible && !queueVisible) {
-            delay(5_000)
-            controlsVisible = false
-        }
-    }
+    // [patched] 控制栏不再自动隐藏
     LaunchedEffect(controlsVisible, queueVisible) {
         when {
             queueVisible -> Unit
@@ -361,6 +369,8 @@ internal fun ImmersivePlayer(
                 setConsumeCenterKeyUp = { consumeCenterKeyUp = it },
                 onCenter = container.playbackController::playPause,
                 onReveal = ::revealControls,
+                onPrevious = container.playbackController::previous,
+                onNext = container.playbackController::next,
             )
             .pointerInput(controlsVisible, queueVisible) {
                 if (!controlsVisible && !queueVisible) {
@@ -383,6 +393,8 @@ internal fun ImmersivePlayer(
             title = title,
             artist = artist,
             audioFormat = audioFormat,
+            playMode = playback.playMode,
+            roaming = roaming,
             isPlaying = playback.isPlaying,
             lyricIdentity = playback.nowPlayingIdentity,
             syncedLyrics = syncedLyrics,
@@ -391,78 +403,85 @@ internal fun ImmersivePlayer(
             lyricsLoading = lyricsLoading,
             lyricsFailed = lyricsFailed,
             playbackError = playback.error?.displayName,
+            errorAutoAdvanceSeconds = playback.errorAutoAdvanceSeconds,
             queueError = playback.queueError,
             canRetryQueue = playback.canRetryQueue,
             onRetryQueue = container.playbackController::retryQueuePage,
             roamError = playback.roamError,
             canRetryRoam = playback.canRetryRoam,
             onRetryRoam = container.playbackController::retryRoam,
+            onClearRoamError = container.playbackController::clearRoamError,
             presentationError = presentation.retryableFailure,
             canRetryPresentation = presentation.canRetry,
             onRetryPresentation = { container.nowPlayingPresenter.retryCurrentPresentation() },
             statusRetryFocus = statusRetryFocus,
             statusRetryReturnFocus = progressFocus,
             onStatusInteraction = ::revealControls,
+            onBack = onBack,
+            onSeekToMs = { targetMs ->
+                revealControls()
+                container.playbackController.seekTo(targetMs)
+            },
         )
         if (controlsVisible && !queueVisible) {
-            PlaybackProgressValues(playbackProgress) { positionMs, durationMs ->
-                PlayerControlOverlay(
-                    positionMs = positionMs,
-                    durationMs = durationMs,
-                    isPlaying = playback.isPlaying,
-                    roaming = roaming,
-                    previousEnabled = previousEnabled,
-                    nextEnabled = nextEnabled,
-                    progressFocus = progressFocus,
-                    previousFocus = previousFocus,
-                    playFocus = playFocus,
-                    nextFocus = nextFocus,
-                    favoriteFocus = favoriteFocus,
-                    modeFocus = modeFocus,
-                    queueFocus = queueFocus,
-                    exitRoamFocus = exitRoamFocus,
-                    statusRetryFocus = statusRetryFocus,
-                    statusRetryAvailable = statusRetryAvailable,
-                    playMode = playback.playMode,
-                    favorite = currentFavorite,
-                    favoriteEnabled = playback.mediaId.isNotBlank() && !favoritePending,
-                    queueCount = playback.loadedPlayableCount,
-                    onInteraction = ::revealControls,
-                    onSeek = container.playbackController::seekBy,
-                    onPrevious = {
-                        revealControls()
-                        container.playbackController.previous()
-                    },
-                    onPlayPause = {
-                        revealControls()
-                        container.playbackController.playPause()
-                    },
-                    onNext = {
-                        revealControls()
-                        container.playbackController.next()
-                    },
-                    onToggleFavorite = {
-                        val trackGuid = playback.mediaId
-                        if (trackGuid.isBlank() || favoritePending) return@PlayerControlOverlay
-                        actionScope.launch {
-                            container.musicRepository.toggleFavorite(trackGuid, currentFavorite)
-                                .onFailure {
-                                    Toast.makeText(context, "收藏操作失败，请重试", Toast.LENGTH_SHORT).show()
-                                }
-                        }
-                    },
-                    onCyclePlayMode = { container.playbackController.cyclePlayMode() },
-                    onOpenQueue = {
-                        if (playback.queueItems.isEmpty()) {
-                            Toast.makeText(context, "当前播放列表为空", Toast.LENGTH_SHORT).show()
-                        } else {
-                            queueVisible = true
-                        }
-                    },
-                    onExitRoam = onExitRoam,
-                    modifier = Modifier.align(Alignment.BottomCenter),
-                )
-            }
+            PlayerControlOverlay(
+                positionMs = 0L,
+                durationMs = 0L,
+                playbackProgressState = playbackProgress,
+                isPlaying = playback.isPlaying,
+                roaming = roaming,
+                previousEnabled = previousEnabled,
+                nextEnabled = nextEnabled,
+                progressFocus = progressFocus,
+                previousFocus = previousFocus,
+                playFocus = playFocus,
+                nextFocus = nextFocus,
+                favoriteFocus = favoriteFocus,
+                modeFocus = modeFocus,
+                queueFocus = queueFocus,
+                exitRoamFocus = exitRoamFocus,
+                statusRetryFocus = statusRetryFocus,
+                statusRetryAvailable = statusRetryAvailable,
+                playMode = playback.playMode,
+                favorite = currentFavorite,
+                favoriteEnabled = playback.mediaId.isNotBlank() && !favoritePending,
+                queueCount = playback.loadedPlayableCount,
+                onInteraction = ::revealControls,
+                onSeek = container.playbackController::seekBy,
+                onSeekToMs = container.playbackController::seekTo,
+                onPrevious = {
+                    revealControls()
+                    container.playbackController.previous()
+                },
+                onPlayPause = {
+                    revealControls()
+                    container.playbackController.playPause()
+                },
+                onNext = {
+                    revealControls()
+                    container.playbackController.next()
+                },
+                onToggleFavorite = {
+                    val trackGuid = playback.mediaId
+                    if (trackGuid.isBlank() || favoritePending) return@PlayerControlOverlay
+                    actionScope.launch {
+                        container.musicRepository.toggleFavorite(trackGuid, currentFavorite)
+                            .onFailure {
+                                Toast.makeText(context, "收藏操作失败，请重试", Toast.LENGTH_SHORT).show()
+                            }
+                    }
+                },
+                onCyclePlayMode = { container.playbackController.cyclePlayMode() },
+                onOpenQueue = {
+                    if (playback.queueItems.isEmpty()) {
+                        Toast.makeText(context, "当前播放列表为空", Toast.LENGTH_SHORT).show()
+                    } else {
+                        queueVisible = true
+                    }
+                },
+                onExitRoam = onExitRoam,
+                modifier = Modifier.align(Alignment.BottomCenter),
+            )
         }
         if (queueVisible) {
             PlaybackQueueOverlay(
@@ -474,6 +493,10 @@ internal fun ImmersivePlayer(
                 onSelect = container.playbackController::selectQueueItem,
                 onRemove = container.playbackController::removeQueueItem,
                 onInteraction = ::revealControls,
+                onClose = {
+                    queueVisible = false
+                    controlsVisible = true
+                },
             )
         }
     }
@@ -515,6 +538,8 @@ internal fun Modifier.revealPlayerChromeOnKey(
     setConsumeCenterKeyUp: (Boolean) -> Unit,
     onCenter: () -> Unit,
     onReveal: () -> Unit,
+    onPrevious: (() -> Unit)? = null,
+    onNext: (() -> Unit)? = null,
 ): Modifier = onPreviewKeyEvent { event ->
     val isCenter = event.key == Key.Enter || event.key == Key.DirectionCenter
     when {
@@ -522,11 +547,27 @@ internal fun Modifier.revealPlayerChromeOnKey(
             if (event.type == KeyEventType.KeyUp) setConsumeCenterKeyUp(false)
             true
         }
+        event.type == KeyEventType.KeyDown && event.key == Key.MediaPrevious && onPrevious != null -> {
+            onPrevious()
+            true
+        }
+        event.type == KeyEventType.KeyDown && event.key == Key.MediaNext && onNext != null -> {
+            onNext()
+            true
+        }
         event.type != KeyEventType.KeyDown || chromeVisible -> false
         isCenter -> {
             setConsumeCenterKeyUp(true)
             onCenter()
             onReveal()
+            true
+        }
+        event.key == Key.DirectionLeft && onPrevious != null -> {
+            onPrevious()
+            true
+        }
+        event.key == Key.DirectionRight && onNext != null -> {
+            onNext()
             true
         }
         event.key == Key.DirectionLeft ||
@@ -606,6 +647,8 @@ private fun PlayerMainContent(
     title: String,
     artist: String,
     audioFormat: String,
+    playMode: PlayMode,
+    roaming: Boolean,
     isPlaying: Boolean,
     lyricIdentity: NowPlayingIdentity?,
     syncedLyrics: SyncedLyrics?,
@@ -614,138 +657,63 @@ private fun PlayerMainContent(
     lyricsLoading: Boolean,
     lyricsFailed: Boolean,
     playbackError: String?,
+    errorAutoAdvanceSeconds: Int?,
     queueError: String?,
     canRetryQueue: Boolean,
     onRetryQueue: () -> Unit,
     roamError: AppError?,
     canRetryRoam: Boolean,
     onRetryRoam: () -> Unit,
+    onClearRoamError: () -> Unit,
     presentationError: AppError?,
     canRetryPresentation: Boolean,
     onRetryPresentation: () -> Unit,
     statusRetryFocus: FocusRequester,
     statusRetryReturnFocus: FocusRequester,
     onStatusInteraction: () -> Unit,
+    onBack: () -> Unit,
+    onSeekToMs: (Long) -> Unit,
 ) {
-    val placeholder = title.take(1).ifBlank { "音" }
-    if (poster) {
-        Box(Modifier.fillMaxSize()) {
-            if (artworkBitmap != null) {
-                Image(
-                    artworkBitmap.asImageBitmap(),
-                    null,
-                    Modifier.fillMaxWidth(0.58f).fillMaxHeight(),
-                    contentScale = ContentScale.Crop,
-                )
-            } else {
-                PlayerArtworkPlaceholder(
-                    placeholder,
-                    placeholderAccent,
-                    Modifier.fillMaxWidth(0.58f).fillMaxHeight(),
-                    RectangleShape,
-                )
-            }
-            Box(
-                Modifier.fillMaxSize().background(
-                    Brush.horizontalGradient(
-                        0.34f to Color.Transparent,
-                        0.50f to posterPanelColor,
-                    ),
-                ),
-            )
-            Box(
-                Modifier.fillMaxWidth(0.50f).fillMaxHeight().align(Alignment.CenterEnd)
-                    .background(
-                        Brush.horizontalGradient(
-                            0f to posterPanelColor,
-                            1f to androidx.compose.ui.graphics.lerp(
-                                posterPanelColor,
-                                FnColors.Background,
-                                0.10f,
-                            ),
-                        ),
-                    ),
-            )
-            PlayerDetails(
-                title = title,
-                artist = artist,
-                audioFormat = audioFormat,
-                isPlaying = isPlaying,
-                lyricIdentity = lyricIdentity,
-                syncedLyrics = syncedLyrics,
-                playbackProgress = playbackProgress,
-                staticLyric = staticLyric,
-                lyricsLoading = lyricsLoading,
-                lyricsFailed = lyricsFailed,
-                playbackError = playbackError,
-                queueError = queueError,
-                canRetryQueue = canRetryQueue,
-                onRetryQueue = onRetryQueue,
-                roamError = roamError,
-                canRetryRoam = canRetryRoam,
-                onRetryRoam = onRetryRoam,
-                presentationError = presentationError,
-                canRetryPresentation = canRetryPresentation,
-                onRetryPresentation = onRetryPresentation,
-                statusRetryFocus = statusRetryFocus,
-                statusRetryReturnFocus = statusRetryReturnFocus,
-                onStatusInteraction = onStatusInteraction,
-                poster = true,
-                modifier = Modifier.fillMaxWidth(0.46f).fillMaxHeight().align(Alignment.CenterEnd)
-                    .padding(
-                        start = 10.dp,
-                        end = 40.dp,
-                        top = 64.dp,
-                        bottom = if (controlsVisible) 132.dp else 48.dp,
-                    ),
-                controlsVisible = controlsVisible,
-            )
-        }
-    } else {
-        Row(Modifier.fillMaxSize()) {
-            BoxWithConstraints(
-                Modifier.weight(0.49f).fillMaxHeight().padding(end = 14.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                val discSize = minOf(maxWidth, maxHeight).coerceAtMost(430.dp)
-                DiscArtwork(artworkBitmap, placeholder, placeholderAccent, isPlaying, discSize)
-            }
-            PlayerDetails(
-                title = title,
-                artist = artist,
-                audioFormat = audioFormat,
-                isPlaying = isPlaying,
-                lyricIdentity = lyricIdentity,
-                syncedLyrics = syncedLyrics,
-                playbackProgress = playbackProgress,
-                staticLyric = staticLyric,
-                lyricsLoading = lyricsLoading,
-                lyricsFailed = lyricsFailed,
-                playbackError = playbackError,
-                queueError = queueError,
-                canRetryQueue = canRetryQueue,
-                onRetryQueue = onRetryQueue,
-                roamError = roamError,
-                canRetryRoam = canRetryRoam,
-                onRetryRoam = onRetryRoam,
-                presentationError = presentationError,
-                canRetryPresentation = canRetryPresentation,
-                onRetryPresentation = onRetryPresentation,
-                statusRetryFocus = statusRetryFocus,
-                statusRetryReturnFocus = statusRetryReturnFocus,
-                onStatusInteraction = onStatusInteraction,
-                poster = false,
-                modifier = Modifier.weight(0.51f).fillMaxHeight()
-                    .padding(
-                        start = 26.dp,
-                        end = 44.dp,
-                        top = 30.dp,
-                        bottom = if (controlsVisible) 132.dp else 48.dp,
-                    ),
-                controlsVisible = controlsVisible,
-            )
-        }
-    }
+    PlayerDetails(
+        title = title,
+        artist = artist,
+        audioFormat = audioFormat,
+        playMode = playMode,
+        roaming = roaming,
+        isPlaying = isPlaying,
+        lyricIdentity = lyricIdentity,
+        syncedLyrics = syncedLyrics,
+        playbackProgress = playbackProgress,
+        staticLyric = staticLyric,
+        lyricsLoading = lyricsLoading,
+        lyricsFailed = lyricsFailed,
+        playbackError = playbackError,
+        errorAutoAdvanceSeconds = errorAutoAdvanceSeconds,
+        queueError = queueError,
+        canRetryQueue = canRetryQueue,
+        onRetryQueue = onRetryQueue,
+        roamError = roamError,
+        canRetryRoam = canRetryRoam,
+        onRetryRoam = onRetryRoam,
+        onClearRoamError = onClearRoamError,
+        presentationError = presentationError,
+        canRetryPresentation = canRetryPresentation,
+        onRetryPresentation = onRetryPresentation,
+        statusRetryFocus = statusRetryFocus,
+        statusRetryReturnFocus = statusRetryReturnFocus,
+        onStatusInteraction = onStatusInteraction,
+        onBack = onBack,
+        onSeekToMs = onSeekToMs,
+        poster = poster,
+        controlsVisible = controlsVisible,
+        modifier = Modifier.fillMaxSize()
+            .padding(
+                start = 40.dp,
+                end = 40.dp,
+                top = 20.dp,
+                bottom = if (controlsVisible) 152.dp else 32.dp,
+            ),
+    )
 }
 
 @Composable
@@ -753,6 +721,8 @@ private fun PlayerDetails(
     title: String,
     artist: String,
     audioFormat: String,
+    playMode: PlayMode,
+    roaming: Boolean,
     isPlaying: Boolean,
     lyricIdentity: NowPlayingIdentity?,
     syncedLyrics: SyncedLyrics?,
@@ -761,61 +731,104 @@ private fun PlayerDetails(
     lyricsLoading: Boolean,
     lyricsFailed: Boolean,
     playbackError: String?,
+    errorAutoAdvanceSeconds: Int?,
     queueError: String?,
     canRetryQueue: Boolean,
     onRetryQueue: () -> Unit,
     roamError: AppError?,
     canRetryRoam: Boolean,
     onRetryRoam: () -> Unit,
+    onClearRoamError: () -> Unit,
     presentationError: AppError?,
     canRetryPresentation: Boolean,
     onRetryPresentation: () -> Unit,
     statusRetryFocus: FocusRequester,
     statusRetryReturnFocus: FocusRequester,
     onStatusInteraction: () -> Unit,
+    onBack: () -> Unit,
+    onSeekToMs: (Long) -> Unit,
     poster: Boolean,
     controlsVisible: Boolean,
     modifier: Modifier = Modifier,
 ) {
     Column(modifier) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        // 顶部操作与状态栏：显式返回列表按钮 + 音质与播放模式标签
+        Row(
+            Modifier.fillMaxWidth().height(44.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            PlayerBackPillButton(onClick = onBack)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (audioFormat.isNotBlank()) {
+                    AudioFormatBadge(audioFormat, poster)
+                }
+                val modeTag = if (roaming) "私人漫游" else playModeLabel(playMode)
+                Box(
+                    Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(if (roaming) FnColors.EmeraldSoft else Color.White.copy(alpha = 0.08f))
+                        .border(1.dp, if (roaming) FnColors.Emerald.copy(alpha = 0.45f) else FnColors.CardBorder, RoundedCornerShape(999.dp))
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        modeTag,
+                        color = if (roaming) FnColors.Emerald else FnColors.Muted,
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.Bottom,
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
             Text(
                 title,
-                fontSize = if (poster) 22.sp else 32.sp,
-                lineHeight = if (poster) 28.sp else 38.sp,
+                color = FnColors.Text,
+                fontSize = 28.sp,
+                lineHeight = 34.sp,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f, fill = false),
             )
-            if (audioFormat.isNotBlank()) {
-                Spacer(Modifier.width(12.dp))
-                AudioFormatBadge(audioFormat, poster)
-            }
+            Text(
+                artist.ifBlank { "未知演唱者" },
+                color = FnColors.Muted,
+                fontSize = 17.sp,
+                lineHeight = 22.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(bottom = 2.dp),
+            )
         }
-        Spacer(Modifier.height(4.dp))
-        Text(
-            artist.ifBlank { "未知演唱者" },
-            color = FnColors.Muted,
-            fontSize = if (poster) 16.sp else 20.sp,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Spacer(Modifier.height(if (poster) 44.dp else 34.dp))
+        Spacer(Modifier.height(14.dp))
         SmoothLyricProgress(
             progress = playbackProgress,
             isPlaying = isPlaying,
             identity = lyricIdentity,
-        ) { positionMs ->
+        ) { positionProvider ->
             key(lyricIdentity?.namespace, lyricIdentity?.mediaId, syncedLyrics) {
                 TvLyrics(
                     lyrics = syncedLyrics,
-                    positionMs = positionMs,
+                    positionMs = 0L,
+                    positionProvider = positionProvider,
                     staticLyric = staticLyric,
                     loading = lyricsLoading,
                     failed = lyricsFailed,
                     poster = poster,
                     controlsVisible = controlsVisible,
+                    onSeekToMs = onSeekToMs,
                     modifier = Modifier.weight(1f),
                 )
             }
@@ -828,10 +841,22 @@ private fun PlayerDetails(
             presentationError = presentationError,
             canRetryPresentation = canRetryPresentation,
             playbackError = playbackError,
+            errorAutoAdvanceSeconds = errorAutoAdvanceSeconds,
         )
         if (status != null) {
-            Row(Modifier.fillMaxWidth().height(42.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(status.message, color = FnColors.Coral, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+            Row(
+                Modifier.fillMaxWidth().height(44.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    status.message,
+                    color = FnColors.Coral,
+                    fontSize = 15.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
                 val retryAction = when (status.retry) {
                     PlayerStatusRetry.Roam -> onRetryRoam
                     PlayerStatusRetry.Queue -> onRetryQueue
@@ -846,8 +871,49 @@ private fun PlayerDetails(
                         onRetry = retryAction,
                     )
                 }
+                if (roamError != null) {
+                    Button(
+                        onClick = {
+                            onStatusInteraction()
+                            onClearRoamError()
+                        },
+                        modifier = Modifier.height(38.dp),
+                        colors = ButtonDefaults.colors(
+                            containerColor = Color.White.copy(alpha = 0.12f),
+                            contentColor = FnColors.Text,
+                            focusedContainerColor = FnColors.Emerald,
+                            focusedContentColor = FnColors.Background,
+                        ),
+                    ) { Text("关闭提示", fontSize = 13.sp, maxLines = 1) }
+                }
             }
         }
+    }
+}
+
+/** 全屏播放页左上角显式返回按钮，适配纯触屏音箱退出全屏回到列表页。 */
+@Composable
+private fun PlayerBackPillButton(onClick: () -> Unit) {
+    val shape = RoundedCornerShape(999.dp)
+    Box(
+        Modifier
+            .height(42.dp)
+            .clip(shape)
+            .background(Color.White.copy(alpha = 0.10f))
+            .border(1.dp, FnColors.CardBorder, shape)
+            .playerTouchTarget(onClick = onClick)
+            .padding(horizontal = 16.dp)
+            .semantics { contentDescription = "返回播放列表" },
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            "⌄  返回列表",
+            color = FnColors.Text,
+            fontSize = 14.sp,
+            lineHeight = 18.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+        )
     }
 }
 
@@ -1019,6 +1085,8 @@ internal fun TvLyrics(
     poster: Boolean,
     modifier: Modifier = Modifier,
     controlsVisible: Boolean = false,
+    positionProvider: (() -> Long)? = null,
+    onSeekToMs: (Long) -> Unit = {},
 ) {
     Box(
         modifier
@@ -1034,46 +1102,64 @@ internal fun TvLyrics(
         when {
             lyrics != null && lyrics.lines.isNotEmpty() -> {
                 val listState = rememberLazyListState()
-                val positionState = rememberUpdatedState(positionMs.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt())
-                val currentPosition = remember { { positionState.value } }
-                androidx.compose.runtime.CompositionLocalProvider(
-                    androidx.compose.material3.LocalTextStyle provides TextStyle(
+                val latestProvider by rememberUpdatedState(positionProvider)
+                val fallbackPosition by rememberUpdatedState(positionMs)
+                val currentPosition = remember {
+                    {
+                        val raw = latestProvider?.invoke() ?: fallbackPosition
+                        raw.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+                    }
+                }
+                val baseTextStyle = remember {
+                    TextStyle(
                         color = FnColors.Text,
-                        fontSize = if (poster) 20.sp else 23.sp,
-                        lineHeight = if (poster) 24.sp else 27.sp,
-                    ),
+                        fontSize = 34.sp,
+                        lineHeight = 42.sp,
+                    )
+                }
+                val normalStyle = remember {
+                    TextStyle(
+                        color = FnColors.Text,
+                        fontSize = 38.sp,
+                        lineHeight = 48.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+                val accompanimentStyle = remember {
+                    TextStyle(
+                        color = FnColors.Text,
+                        fontSize = 30.sp,
+                        lineHeight = 40.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                val dotsDefaults = remember {
+                    KaraokeBreathingDotsDefaults(
+                        number = 1,
+                        size = 0.dp,
+                        margin = 0.dp,
+                    )
+                }
+                androidx.compose.runtime.CompositionLocalProvider(
+                    androidx.compose.material3.LocalTextStyle provides baseTextStyle,
                 ) {
                     KaraokeLyricsView(
                         listState = listState,
                         lyrics = lyrics,
                         currentPosition = currentPosition,
-                        onLineClicked = {},
+                        onLineClicked = { line -> onSeekToMs(line.start.toLong()) },
                         onLinePressed = {},
                         modifier = Modifier.fillMaxSize().focusProperties { canFocus = false },
-                        normalLineTextStyle = TextStyle(
-                            color = FnColors.Text,
-                            fontSize = if (poster) 24.sp else 27.sp,
-                            lineHeight = if (poster) 29.sp else 32.sp,
-                            fontWeight = FontWeight.Bold,
-                        ),
-                        accompanimentLineTextStyle = TextStyle(
-                            color = FnColors.Text,
-                            fontSize = if (poster) 19.sp else 21.sp,
-                            lineHeight = if (poster) 23.sp else 25.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        ),
+                        normalLineTextStyle = normalStyle,
+                        accompanimentLineTextStyle = accompanimentStyle,
                         textColor = FnColors.Text,
                         blendMode = BlendMode.SrcOver,
                         useBlurEffect = false,
                         showTranslation = true,
                         showPhonetic = false,
-                        offset = if (poster) 42.dp else 48.dp,
+                        offset = 24.dp,
                         keepAliveZone = 0.dp,
-                        breathingDotsDefaults = KaraokeBreathingDotsDefaults(
-                            number = 1,
-                            size = 0.dp,
-                            margin = 0.dp,
-                        ),
+                        breathingDotsDefaults = dotsDefaults,
                     )
                 }
             }
@@ -1121,7 +1207,7 @@ private fun SmoothLyricProgress(
     progress: State<PlaybackProgressState>,
     isPlaying: Boolean,
     identity: NowPlayingIdentity?,
-    content: @Composable (positionMs: Long) -> Unit,
+    content: @Composable (positionProvider: () -> Long) -> Unit,
 ) {
     val snapshot = progress.value
     val anchor = remember(identity, snapshot.positionMs, snapshot.durationMs, isPlaying) {
@@ -1132,25 +1218,31 @@ private fun SmoothLyricProgress(
         )
     }
     val currentAnchor by rememberUpdatedState(anchor)
-    var interpolatedPositionMs by remember(identity) { mutableLongStateOf(snapshot.positionMs) }
+    val interpolatedPositionMs = remember(identity) { mutableLongStateOf(snapshot.positionMs) }
 
     LaunchedEffect(identity, isPlaying, snapshot.durationMs) {
         if (!isPlaying) return@LaunchedEffect
         while (isActive) {
-            withFrameNanos {
-                val latest = currentAnchor
-                interpolatedPositionMs = interpolatedLyricPosition(
-                    anchorPositionMs = latest.positionMs,
-                    anchorObservedAtMs = latest.observedAtMs,
-                    frameObservedAtMs = SystemClock.uptimeMillis(),
-                    durationMs = latest.durationMs,
-                    isPlaying = true,
-                )
-            }
+            val latest = currentAnchor
+            interpolatedPositionMs.longValue = interpolatedLyricPosition(
+                anchorPositionMs = latest.positionMs,
+                anchorObservedAtMs = latest.observedAtMs,
+                frameObservedAtMs = SystemClock.uptimeMillis(),
+                durationMs = latest.durationMs,
+                isPlaying = true,
+            )
+            kotlinx.coroutines.delay(64L)
         }
     }
 
-    content(if (isPlaying) interpolatedPositionMs else snapshot.positionMs)
+    val latestSnapshot by rememberUpdatedState(snapshot)
+    val playingState by rememberUpdatedState(isPlaying)
+    val provider = remember(identity) {
+        {
+            if (playingState) interpolatedPositionMs.longValue else latestSnapshot.positionMs
+        }
+    }
+    content(provider)
 }
 
 @Composable
@@ -1163,6 +1255,7 @@ internal fun PlaybackQueueOverlay(
     onSelect: (Int) -> Unit,
     onRemove: (Int) -> Unit,
     onInteraction: () -> Unit,
+    onClose: () -> Unit = {},
 ) {
     val listState = rememberLazyListState()
     var focusedRowKey by remember { mutableStateOf<String?>(null) }
@@ -1189,17 +1282,51 @@ internal fun PlaybackQueueOverlay(
             requestedFocusKey = relocationKey
         }
     }
-    Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.34f))) {
+    Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.45f))) {
+        // 左侧空白暗影区域支持触屏点击直接关闭队列抽屉
+        Box(
+            Modifier
+                .fillMaxHeight()
+                .fillMaxWidth(0.46f)
+                .align(Alignment.CenterStart)
+                .pointerInput(onClose) {
+                    detectTapGestures { onClose() }
+                },
+        )
         Column(
-            Modifier.fillMaxHeight().fillMaxWidth(0.43f).align(Alignment.CenterEnd)
-                .background(Color(0xF3121717)).padding(horizontal = 24.dp, vertical = 28.dp),
+            Modifier.fillMaxHeight().fillMaxWidth(0.54f).align(Alignment.CenterEnd)
+                .background(Color(0xF512161A))
+                .border(1.dp, FnColors.Divider)
+                .padding(horizontal = 24.dp, vertical = 22.dp),
         ) {
-            Text("当前播放 ($loadedCount)", fontSize = 25.sp, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.height(18.dp))
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("当前播放队列", fontSize = 23.sp, fontWeight = FontWeight.Bold, color = FnColors.Text)
+                    Text("共 $loadedCount 首", fontSize = 14.sp, color = FnColors.Muted, modifier = Modifier.padding(bottom = 2.dp))
+                }
+                Box(
+                    Modifier
+                        .height(38.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Color.White.copy(alpha = 0.08f))
+                        .border(1.dp, FnColors.CardBorder, RoundedCornerShape(999.dp))
+                        .playerTouchTarget(onClick = onClose)
+                        .padding(horizontal = 14.dp)
+                        .semantics { contentDescription = "关闭播放队列" },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("✕ 关闭", color = FnColors.Text, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                }
+            }
+            Spacer(Modifier.height(14.dp))
             LazyColumn(
                 state = listState,
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(3.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 itemsIndexed(
                     items = items,
@@ -1211,8 +1338,8 @@ internal fun PlaybackQueueOverlay(
                     LaunchedEffect(requestedFocusKey, rowKey) {
                         if (requestedFocusKey == rowKey) requester.requestFocus()
                     }
-                    val rowShape = RoundedCornerShape(5.dp)
-                    Row(Modifier.fillMaxWidth().height(54.dp), verticalAlignment = Alignment.CenterVertically) {
+                    val rowShape = RoundedCornerShape(10.dp)
+                    Row(Modifier.fillMaxWidth().height(62.dp), verticalAlignment = Alignment.CenterVertically) {
                         Button(
                             onClick = {
                                 onInteraction()
@@ -1238,76 +1365,78 @@ internal fun PlaybackQueueOverlay(
                             shape = ButtonDefaults.shape(rowShape, rowShape, rowShape, rowShape, rowShape),
                             scale = ButtonDefaults.scale(focusedScale = 1f),
                             colors = ButtonDefaults.colors(
-                                containerColor = if (item.isCurrent) Color.White.copy(alpha = 0.055f) else Color.Transparent,
+                                containerColor = if (item.isCurrent) FnColors.EmeraldSoft else Color.White.copy(alpha = 0.03f),
                                 contentColor = FnColors.Text,
-                                focusedContainerColor = Color.White.copy(alpha = 0.075f),
+                                focusedContainerColor = FnColors.EmeraldSoft.copy(alpha = 0.9f),
                                 focusedContentColor = FnColors.Text,
-                                pressedContainerColor = Color.White.copy(alpha = 0.10f),
+                                pressedContainerColor = FnColors.EmeraldSoft,
                                 pressedContentColor = FnColors.Text,
                             ),
                             border = ButtonDefaults.border(
                                 border = Border(
                                     BorderStroke(
                                         1.dp,
-                                        if (item.isCurrent) Color.White.copy(alpha = 0.30f) else Color.Transparent,
+                                        if (item.isCurrent) FnColors.Emerald.copy(alpha = 0.5f) else Color.Transparent,
                                     ),
                                     shape = rowShape,
                                 ),
-                                focusedBorder = Border(BorderStroke(1.25.dp, Color.White.copy(alpha = 0.86f)), shape = rowShape),
-                                pressedBorder = Border(BorderStroke(1.25.dp, Color.White.copy(alpha = 0.72f)), shape = rowShape),
+                                focusedBorder = Border(BorderStroke(1.25.dp, FnColors.Emerald), shape = rowShape),
+                                pressedBorder = Border(BorderStroke(1.25.dp, FnColors.Emerald), shape = rowShape),
                             ),
                             contentPadding = PaddingValues(0.dp),
                         ) {
                             Row(
-                                Modifier.fillMaxSize().padding(start = 12.dp, end = 10.dp),
+                                Modifier.fillMaxSize().padding(start = 14.dp, end = 12.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                            Text(
-                                "${index + 1}",
-                                color = FnColors.Muted,
-                                fontSize = 13.sp,
-                                lineHeight = 16.sp,
-                                modifier = Modifier.width(30.dp),
-                            )
-                            Column(
-                                Modifier.weight(1f).fillMaxHeight(),
-                                verticalArrangement = Arrangement.Center,
-                            ) {
                                 Text(
-                                    item.title.ifBlank { "未知歌曲" },
-                                    fontSize = 16.sp,
-                                    lineHeight = 19.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
+                                    "${index + 1}",
+                                    color = if (item.isCurrent) FnColors.Emerald else FnColors.Muted,
+                                    fontSize = 14.sp,
+                                    fontWeight = if (item.isCurrent) FontWeight.Bold else FontWeight.Normal,
+                                    modifier = Modifier.width(34.dp),
                                 )
-                                Text(
-                                    item.artist.ifBlank { "未知演唱者" },
-                                    color = FnColors.Muted,
-                                    fontSize = 12.sp,
-                                    lineHeight = 15.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            if (item.isCurrent) {
-                                Text(
-                                    "正在播放",
-                                    color = FnColors.Coral,
-                                    fontSize = 11.sp,
-                                    lineHeight = 14.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    maxLines = 1,
-                                )
-                            }
+                                Column(
+                                    Modifier.weight(1f).fillMaxHeight(),
+                                    verticalArrangement = Arrangement.Center,
+                                ) {
+                                    Text(
+                                        item.title.ifBlank { "未知歌曲" },
+                                        color = if (item.isCurrent) FnColors.Emerald else FnColors.Text,
+                                        fontSize = 16.sp,
+                                        fontWeight = if (item.isCurrent) FontWeight.SemiBold else FontWeight.Medium,
+                                        lineHeight = 20.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        item.artist.ifBlank { "未知演唱者" },
+                                        color = FnColors.Muted,
+                                        fontSize = 13.sp,
+                                        lineHeight = 16.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                if (item.isCurrent) {
+                                    Text(
+                                        "正在播放",
+                                        color = FnColors.Emerald,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                    )
+                                }
                             }
                         }
+                        Spacer(Modifier.width(6.dp))
                         Button(
                             onClick = {
                                 onInteraction()
                                 focusedRowKey = rowKey
                                 onRemove(item.queueIndex)
                             },
-                            modifier = Modifier.size(40.dp)
+                            modifier = Modifier.size(48.dp)
                                 .focusProperties {
                                     left = requester
                                     right = FocusRequester.Cancel
@@ -1324,10 +1453,10 @@ internal fun PlaybackQueueOverlay(
                             scale = ButtonDefaults.scale(focusedScale = 1f),
                             colors = ButtonDefaults.colors(
                                 containerColor = Color.Transparent,
-                                contentColor = FnColors.Muted.copy(alpha = 0.82f),
-                                focusedContainerColor = Color.White.copy(alpha = 0.10f),
+                                contentColor = FnColors.Muted.copy(alpha = 0.85f),
+                                focusedContainerColor = Color.White.copy(alpha = 0.12f),
                                 focusedContentColor = FnColors.Coral,
-                                pressedContainerColor = Color.White.copy(alpha = 0.14f),
+                                pressedContainerColor = Color.White.copy(alpha = 0.16f),
                                 pressedContentColor = FnColors.Coral,
                             ),
                             border = ButtonDefaults.border(
@@ -1420,84 +1549,32 @@ internal fun PlayerControlOverlay(
     onOpenQueue: () -> Unit,
     onExitRoam: () -> Unit,
     modifier: Modifier = Modifier,
+    playbackProgressState: State<PlaybackProgressState>? = null,
+    onSeekToMs: (Long) -> Unit = { target -> onSeek(target - positionMs) },
 ) {
-    var progressFocused by remember { mutableStateOf(false) }
-    val fraction = playerProgressFraction(positionMs, durationMs)
     Column(
-        modifier.fillMaxWidth().height(124.dp)
+        modifier.fillMaxWidth().height(148.dp)
             .background(
                 Brush.verticalGradient(
                     0f to Color.Transparent,
-                    0.38f to Color(0x2B090D0C),
-                    1f to Color(0xA3090D0C),
+                    0.35f to Color(0x660C0F12),
+                    1f to Color(0xE00C0F12),
                 ),
             )
-            .padding(start = 47.dp, top = 8.dp, end = 47.dp, bottom = 8.dp),
+            .padding(start = 42.dp, top = 6.dp, end = 42.dp, bottom = 10.dp),
     ) {
-        Canvas(
-            Modifier.fillMaxWidth().height(48.dp)
-                .focusProperties {
-                    up = if (statusRetryAvailable) statusRetryFocus else FocusRequester.Cancel
-                    down = playFocus
-                }
-                .focusRequester(progressFocus)
-                .onFocusChanged {
-                    progressFocused = it.isFocused
-                    if (it.isFocused) onInteraction()
-                }
-                .onPreviewKeyEvent { event ->
-                    if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                    when (event.key) {
-                        Key.DirectionLeft -> {
-                            onSeek(-10_000)
-                            onInteraction()
-                            true
-                        }
-                        Key.DirectionRight -> {
-                            onSeek(10_000)
-                            onInteraction()
-                            true
-                        }
-                        Key.DirectionDown -> {
-                            onInteraction()
-                            playFocus.requestFocus()
-                            true
-                        }
-                        Key.DirectionUp -> {
-                            onInteraction()
-                            if (statusRetryAvailable) statusRetryFocus.requestFocus()
-                            true
-                        }
-                        else -> false
-                    }
-                }
-                .pointerInput(positionMs, durationMs) {
-                    if (durationMs > 0L) {
-                        detectTapGestures { offset ->
-                            val targetMs = (durationMs * (offset.x / size.width).coerceIn(0f, 1f)).toLong()
-                            onSeek(targetMs - positionMs)
-                            onInteraction()
-                        }
-                    }
-                }
-                .focusable()
-                .semantics { contentDescription = "播放进度 ${formatDuration(positionMs)} / ${formatDuration(durationMs)}" },
-        ) {
-            val centerY = size.height / 2f
-            val playedX = size.width * fraction
-            drawLine(Color.White.copy(alpha = 0.28f), androidx.compose.ui.geometry.Offset(0f, centerY), androidx.compose.ui.geometry.Offset(size.width, centerY), 2.dp.toPx(), StrokeCap.Round)
-            drawLine(FnColors.Coral, androidx.compose.ui.geometry.Offset(0f, centerY), androidx.compose.ui.geometry.Offset(playedX, centerY), 2.dp.toPx(), StrokeCap.Round)
-            if (progressFocused) drawCircle(FnColors.Coral.copy(alpha = 0.24f), 8.dp.toPx(), androidx.compose.ui.geometry.Offset(playedX, centerY))
-            drawCircle(Color.White, if (progressFocused) 5.dp.toPx() else 3.5.dp.toPx(), androidx.compose.ui.geometry.Offset(playedX, centerY))
-        }
-        Row(
-            Modifier.fillMaxWidth().height(12.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.Top,
-        ) {
-            Text(formatDuration(positionMs), color = Color.White.copy(alpha = 0.72f), fontSize = 9.sp, lineHeight = 10.sp)
-            Text(formatDuration(durationMs), color = Color.White.copy(alpha = 0.72f), fontSize = 9.sp, lineHeight = 10.sp, maxLines = 1)
-        }
+        PlayerProgressBarSection(
+            fallbackPositionMs = positionMs,
+            fallbackDurationMs = durationMs,
+            playbackProgressState = playbackProgressState,
+            progressFocus = progressFocus,
+            playFocus = playFocus,
+            statusRetryFocus = statusRetryFocus,
+            statusRetryAvailable = statusRetryAvailable,
+            onInteraction = onInteraction,
+            onSeek = onSeek,
+            onSeekToMs = onSeekToMs,
+        )
         Box(Modifier.fillMaxWidth().weight(1f)) {
             Row(
                 Modifier.align(Alignment.CenterStart),
@@ -1603,6 +1680,125 @@ internal fun PlayerControlOverlay(
     }
 }
 
+/** 独立隔离播放进度读取，避免每秒 1~2 次进度更新触发下方控制按钮整行重组。 */
+@Composable
+private fun PlayerProgressBarSection(
+    fallbackPositionMs: Long,
+    fallbackDurationMs: Long,
+    playbackProgressState: State<PlaybackProgressState>?,
+    progressFocus: FocusRequester,
+    playFocus: FocusRequester,
+    statusRetryFocus: FocusRequester,
+    statusRetryAvailable: Boolean,
+    onInteraction: () -> Unit,
+    onSeek: (Long) -> Unit,
+    onSeekToMs: (Long) -> Unit,
+) {
+    val snapshot = playbackProgressState?.value
+    val positionMs = snapshot?.positionMs ?: fallbackPositionMs
+    val durationMs = snapshot?.durationMs ?: fallbackDurationMs
+    var progressFocused by remember { mutableStateOf(false) }
+    var dragFraction by remember { mutableStateOf<Float?>(null) }
+    val baseFraction = playerProgressFraction(positionMs, durationMs)
+    val fraction = dragFraction ?: baseFraction
+    val displayPosMs = if (dragFraction != null && durationMs > 0L) {
+        (durationMs * (dragFraction ?: 0f)).toLong()
+    } else {
+        positionMs
+    }
+
+    Canvas(
+        Modifier.fillMaxWidth().height(42.dp)
+            .focusProperties {
+                up = if (statusRetryAvailable) statusRetryFocus else FocusRequester.Cancel
+                down = playFocus
+            }
+            .focusRequester(progressFocus)
+            .onFocusChanged {
+                progressFocused = it.isFocused
+                if (it.isFocused) onInteraction()
+            }
+            .onPreviewKeyEvent { event ->
+                if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                when (event.key) {
+                    Key.DirectionLeft -> {
+                        onSeek(-10_000)
+                        onInteraction()
+                        true
+                    }
+                    Key.DirectionRight -> {
+                        onSeek(10_000)
+                        onInteraction()
+                        true
+                    }
+                    Key.DirectionDown -> {
+                        onInteraction()
+                        playFocus.requestFocus()
+                        true
+                    }
+                    Key.DirectionUp -> {
+                        onInteraction()
+                        if (statusRetryAvailable) statusRetryFocus.requestFocus()
+                        true
+                    }
+                    else -> false
+                }
+            }
+            .pointerInput(durationMs) {
+                if (durationMs > 0L) {
+                    detectTapGestures { offset ->
+                        val targetMs = (durationMs * (offset.x / size.width).coerceIn(0f, 1f)).toLong()
+                        onSeekToMs(targetMs)
+                        onInteraction()
+                    }
+                }
+            }
+            .pointerInput(durationMs) {
+                if (durationMs > 0L) {
+                    detectHorizontalDragGestures(
+                        onDragStart = { offset ->
+                            dragFraction = (offset.x / size.width).coerceIn(0f, 1f)
+                            onInteraction()
+                        },
+                        onHorizontalDrag = { change, _ ->
+                            change.consume()
+                            dragFraction = (change.position.x / size.width).coerceIn(0f, 1f)
+                        },
+                        onDragEnd = {
+                            val finalFrac = dragFraction
+                            dragFraction = null
+                            if (finalFrac != null) {
+                                onSeekToMs((durationMs * finalFrac).toLong())
+                            }
+                            onInteraction()
+                        },
+                        onDragCancel = { dragFraction = null },
+                    )
+                }
+            }
+            .focusable()
+            .semantics { contentDescription = "播放进度 ${formatDuration(displayPosMs)} / ${formatDuration(durationMs)}" },
+    ) {
+        val centerY = size.height / 2f
+        val playedX = size.width * fraction
+        val trackStroke = if (dragFraction != null) 4.dp.toPx() else 3.dp.toPx()
+        drawLine(Color.White.copy(alpha = 0.24f), androidx.compose.ui.geometry.Offset(0f, centerY), androidx.compose.ui.geometry.Offset(size.width, centerY), trackStroke, StrokeCap.Round)
+        drawLine(FnColors.Emerald, androidx.compose.ui.geometry.Offset(0f, centerY), androidx.compose.ui.geometry.Offset(playedX, centerY), trackStroke, StrokeCap.Round)
+        if (progressFocused || dragFraction != null) {
+            drawCircle(FnColors.Emerald.copy(alpha = 0.28f), 10.dp.toPx(), androidx.compose.ui.geometry.Offset(playedX, centerY))
+        }
+        drawCircle(Color.White, if (progressFocused || dragFraction != null) 6.5.dp.toPx() else 5.dp.toPx(), androidx.compose.ui.geometry.Offset(playedX, centerY))
+    }
+    Row(
+        Modifier.fillMaxWidth().height(16.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.Top,
+    ) {
+        Text(formatDuration(displayPosMs), color = FnColors.Muted, fontSize = 12.sp, lineHeight = 14.sp)
+        Text(formatDuration(durationMs), color = FnColors.Muted, fontSize = 12.sp, lineHeight = 14.sp, maxLines = 1)
+    }
+}
+
 @Composable
 private fun PlayerSideActionButton(
     description: String,
@@ -1618,16 +1814,16 @@ private fun PlayerSideActionButton(
     onFocus: () -> Unit,
     onClick: () -> Unit,
 ) {
-    val buttonWidth = if (glyph == null) 104.dp else 36.dp
+    val buttonWidth = if (glyph == null) 168.dp else 62.dp
     Box(
         modifier
-            .size(width = if (glyph == null) 104.dp else 48.dp, height = 48.dp)
+            .size(width = if (glyph == null) 168.dp else 94.dp, height = 94.dp)
             .playerTouchTarget(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         TvMaterialButton(
             onClick = onClick,
-            modifier = Modifier.size(width = buttonWidth, height = 29.dp)
+            modifier = Modifier.size(width = buttonWidth, height = 64.dp)
                 .focusProperties {
                     up = upFocus
                     down = FocusRequester.Cancel
@@ -1642,18 +1838,18 @@ private fun PlayerSideActionButton(
                         this.selected = selected
                     }
                 },
-            scale = ButtonDefaults.scale(focusedScale = 1.1f),
+            scale = ButtonDefaults.scale(focusedScale = 1.08f),
             colors = ButtonDefaults.colors(
-                containerColor = if (emphasized) Color(0x66382A27) else Color.Transparent,
+                containerColor = if (emphasized) FnColors.EmeraldSoft else Color.Transparent,
                 contentColor = when {
-                    selected -> Color(0xFFFF3B4D)
-                    emphasized -> Color(0xFFF0D9D1)
+                    selected -> Color(0xFFFF4D67)
+                    emphasized -> FnColors.Emerald
                     else -> FnColors.Text
                 },
-                focusedContainerColor = if (selected) Color(0xFFF8F3EE) else FnColors.Coral,
-                focusedContentColor = if (selected) Color(0xFFFF3B4D) else FnColors.Background,
-                pressedContainerColor = if (selected) Color(0xFFEDE7E2) else FnColors.Coral,
-                pressedContentColor = if (selected) Color(0xFFFF3B4D) else FnColors.Background,
+                focusedContainerColor = if (selected) Color(0xFF2D1820) else FnColors.Emerald,
+                focusedContentColor = if (selected) Color(0xFFFF4D67) else FnColors.Background,
+                pressedContainerColor = if (selected) Color(0xFF3A1E28) else FnColors.EmeraldDeep,
+                pressedContentColor = if (selected) Color(0xFFFF4D67) else FnColors.Background,
             ),
             contentPadding = PaddingValues(0.dp),
         ) {
@@ -1663,8 +1859,9 @@ private fun PlayerSideActionButton(
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text(
                         label.orEmpty(),
-                        fontSize = 11.sp,
-                        lineHeight = 14.sp,
+                        fontSize = 13.sp,
+                        lineHeight = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -1830,13 +2027,14 @@ private fun PlayerTransportButton(
     onClick: () -> Unit,
 ) {
     Box(
-        Modifier.size(48.dp).playerTouchTarget(enabled, onClick),
+        Modifier.size(82.dp).playerTouchTarget(enabled, onClick),
         contentAlignment = Alignment.Center,
     ) {
+        val btnShape = CircleShape
         TvMaterialButton(
             enabled = enabled,
             onClick = onClick,
-            modifier = Modifier.size(if (emphasized) 36.dp else 29.dp)
+            modifier = Modifier.size(if (emphasized) 70.dp else 62.dp)
                 .focusProperties {
                     up = upFocus
                     down = FocusRequester.Cancel
@@ -1846,13 +2044,14 @@ private fun PlayerTransportButton(
                 .focusRequester(focusRequester)
                 .onFocusChanged { if (it.isFocused) onFocus() }
                 .semantics { contentDescription = description },
-            scale = ButtonDefaults.scale(focusedScale = 1.1f),
+            shape = ButtonDefaults.shape(btnShape, btnShape, btnShape, btnShape, btnShape),
+            scale = ButtonDefaults.scale(focusedScale = 1.08f),
             colors = ButtonDefaults.colors(
-                containerColor = if (emphasized) FnColors.Text else Color.Transparent,
+                containerColor = if (emphasized) FnColors.Emerald else Color.Transparent,
                 contentColor = if (emphasized) FnColors.Background else FnColors.Text,
-                focusedContainerColor = FnColors.Coral,
+                focusedContainerColor = if (emphasized) FnColors.EmeraldDeep else FnColors.Emerald,
                 focusedContentColor = FnColors.Background,
-                pressedContainerColor = FnColors.Coral,
+                pressedContainerColor = FnColors.EmeraldDeep,
                 pressedContentColor = FnColors.Background,
                 disabledContainerColor = Color.Transparent,
                 disabledContentColor = FnColors.Muted.copy(alpha = 0.45f),
@@ -1860,8 +2059,8 @@ private fun PlayerTransportButton(
             contentPadding = PaddingValues(0.dp),
         ) {
             val iconColor = LocalContentColor.current
-            Canvas(Modifier.size(if (emphasized) 18.dp else 14.dp)) {
-                val stroke = 2.5.dp.toPx()
+            Canvas(Modifier.size(if (emphasized) 34.dp else 30.dp)) {
+                val stroke = 4.0.dp.toPx()
                 when (glyph) {
                     TransportGlyph.Play -> {
                         val path = Path().apply {

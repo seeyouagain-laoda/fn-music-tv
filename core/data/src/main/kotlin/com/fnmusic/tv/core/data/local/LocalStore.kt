@@ -173,13 +173,14 @@ class LocalStore(context: Context, val database: AppDatabase = AppDatabase.creat
         dao.pagePayloadBytes() + dao.lyricPayloadBytes() + dao.matchedLyricPayloadBytes() + dao.indexPayloadBytes()
 
     private fun checkpoint() {
-        database.openHelper.writableDatabase.query("PRAGMA wal_checkpoint(TRUNCATE)").close()
+        database.openHelper.writableDatabase.query("PRAGMA wal_checkpoint(TRUNCATE)").use { it.moveToFirst() }
     }
 
     private fun reclaimSpace() {
         spaceReclaimCount += 1
         checkpoint()
-        database.openHelper.writableDatabase.query("PRAGMA incremental_vacuum(1024)").close()
+        database.openHelper.writableDatabase.query("PRAGMA incremental_vacuum(1024)").use { it.moveToFirst() }
+        checkpoint()
     }
 
     private fun now(): Long = System.currentTimeMillis()

@@ -19,7 +19,8 @@ enum class PlayMode {
     Sequence,
 }
 
-val DEFAULT_PLAY_MODE: PlayMode = PlayMode.ListRepeat
+/** 默认播放模式：回声台以随机播放为默认，避免每次启动都回到列表循环。 */
+val DEFAULT_PLAY_MODE: PlayMode = PlayMode.Shuffle
 
 enum class RepeatBehavior { Off, One, All }
 
@@ -68,6 +69,7 @@ sealed interface QueueSource {
     data class Album(val guid: String, override val sort: String) : QueueSource
     data class LibraryAllTracks(override val sort: String) : QueueSource
     data class Favorites(override val sort: String) : QueueSource
+    data class Search(val keyword: String, override val sort: String) : QueueSource
 }
 
 data class QueueCursor(

@@ -7,6 +7,7 @@ import android.os.Bundle
 import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionResult
@@ -17,6 +18,7 @@ import com.fnmusic.tv.core.model.PlaybackCredentials
 import com.fnmusic.tv.core.model.PlaybackTrack
 import com.fnmusic.tv.core.model.RoamWindow
 import com.fnmusic.tv.core.model.Track
+import com.fnmusic.tv.core.model.playback.DEFAULT_PLAY_MODE
 import com.fnmusic.tv.core.model.playback.NowPlayingIdentity
 import com.fnmusic.tv.core.model.playback.PlayMode
 import com.fnmusic.tv.core.model.playback.PlaybackQueueItem
@@ -73,6 +75,7 @@ class PlaybackController(
     private val context: Context,
     private val sessionStore: PlaybackSessionStore,
     private val contentSource: PlaybackContentSource,
+    private val autoPlayOnLaunch: () -> Boolean = { false },
 ) {
     private val _state = MutableStateFlow(PlaybackUiState())
     val state: StateFlow<PlaybackUiState> = _state.asStateFlow()
@@ -98,8 +101,16 @@ class PlaybackController(
     private var presentationRevision = 0L
     private var lastPresentationKey: PresentationKey? = null
     private var lastSnapshotAt = 0L
+    private var lastCheckpointMediaId: String? = null
+    private var lastCheckpointPositionMs = -1L
+    private var errorAutoAdvanceJob: Job? = null
+    private var errorAutoAdvanceSeconds: Int? = null
     private var queueKind = QueueKind.Normal
-    private var playMode = PlayMode.ListRepeat
+    private var playMode = DEFAULT_PLAY_MODE
+    private var desiredPlayMode = DEFAULT_PLAY_MODE
+    private var nextShuffleActivationId = 0L
+    private var shuffleRetryJob: Job? = null
+    private var shuffleRetryAttempt = 0
     private var shuffleOrderIds: List<String> = emptyList()
     private var pendingShuffle: PendingShuffleActivation? = null
     private var frozenQueueSnapshot: PlaybackSnapshot? = null
@@ -119,6 +130,11 @@ class PlaybackController(
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             forceNextPresentationProjection = forceNextPresentationProjection ||
                 shouldForcePresentationProjection(mediaItem != null, reason)
+            // 普通播放队列切歌时清除历史漫游失败残留，避免错误文案粘滞
+            if (queueKind == QueueKind.Normal && roamError != null) {
+                roamError = null
+                failedRoamDirection = null
+            }
             controller?.let { player ->
                 if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) {
                     autoAdvanceGate.reset()
@@ -129,11 +145,18 @@ class PlaybackController(
 
         override fun onPlaybackStateChanged(playbackState: Int) {
             val player = controller ?: return
+            if (player.playerError == null && errorAutoAdvanceJob != null) {
+                cancelErrorAutoAdvance()
+            }
             if (playbackState == Player.STATE_ENDED && queueKind == QueueKind.Roam) {
                 if (autoAdvanceGate.tryConsume(generation, player.currentMediaItem?.mediaId)) {
                     advanceRoam(RoamDirection.Next)
                 }
             }
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            scheduleErrorAutoAdvanceIfPossible(error)
         }
 
         override fun onEvents(player: Player, events: Player.Events) {
@@ -245,11 +268,17 @@ class PlaybackController(
         val selected = startIndex.coerceIn(tracks.indices)
         val activeIds = tracks.map { track -> track.track.guid.value }
         val previousShuffleOrder = shuffleOrderIds
-        val restoreShuffle = playMode == PlayMode.Shuffle
-        if (restoreShuffle) {
-            playMode = PlayMode.ListRepeat
-            shuffleOrderIds = emptyList()
+        val restoreShuffle = (desiredPlayMode == PlayMode.Shuffle || playMode == PlayMode.Shuffle) &&
+            activeIds.distinct().size == activeIds.size
+        val nextShuffleOrder = if (restoreShuffle) {
+            val retained = previousShuffleOrder.filter(activeIds::contains)
+            val added = activeIds.filterNot(retained::contains)
+            retained + stableShuffle(added, snapshotRevision + 1L)
+        } else {
+            emptyList()
         }
+        playMode = if (restoreShuffle) PlayMode.Shuffle else desiredPlayMode
+        shuffleOrderIds = nextShuffleOrder
         queueKind = QueueKind.Normal
         roamWindow = null
         currentRoamId = null
@@ -273,19 +302,17 @@ class PlaybackController(
         failedDirection = null
         queueError = null
         player.setMediaItems(tracks.map(::mediaItem), selected, 0L)
-        applyModeLocally(player, playMode)
+        applyModeLocally(player, if (restoreShuffle) PlayMode.ListRepeat else playMode)
         player.prepare()
         if (autoPlay) player.play() else player.pause()
         PlaybackTransportBridge.setOwnership(PlaybackTransportOwnership.Normal)
         project(player)
         val transition = structuralSnapshot(player)
         if (restoreShuffle) {
-            val retained = previousShuffleOrder.filter(activeIds::contains)
-            val added = activeIds.filterNot(retained::contains)
             requestShuffleActivation(
                 player = player,
-                order = retained + stableShuffle(added, snapshotRevision + 1L),
-                activationRevision = snapshotRevision + 1L,
+                order = nextShuffleOrder,
+                activationRevision = ++nextShuffleActivationId,
                 fallbackMode = PlayMode.ListRepeat,
                 persistOnAccept = true,
                 persistFallbackOnReject = false,
@@ -432,7 +459,7 @@ class PlaybackController(
             requestShuffleActivation(
                 player = player,
                 order = order,
-                activationRevision = snapshotRevision + 1L,
+                activationRevision = ++nextShuffleActivationId,
                 fallbackMode = PlayMode.ListRepeat,
                 persistOnAccept = true,
                 persistFallbackOnReject = false,
@@ -449,6 +476,7 @@ class PlaybackController(
     }
 
     fun playPause() {
+        cancelErrorAutoAdvance()
         controller?.let { player ->
             when {
                 player.isPlaying -> player.pause()
@@ -466,30 +494,59 @@ class PlaybackController(
     }
 
     fun next() {
+        cancelErrorAutoAdvance()
         if (queueKind == QueueKind.Roam) advanceRoam(RoamDirection.Next)
-        else controller?.seekToNextMediaItem()
+        else {
+            controller?.let { player ->
+                if (player.hasNextMediaItem()) {
+                    player.seekToNextMediaItem()
+                } else if (player.mediaItemCount > 1) {
+                    player.seekTo(0, 0L)
+                }
+                if (player.playerError != null) {
+                    player.prepare()
+                    player.play()
+                }
+            }
+        }
     }
 
     fun previous() {
+        cancelErrorAutoAdvance()
         if (queueKind == QueueKind.Roam) {
             advanceRoam(RoamDirection.Previous)
             return
         }
         controller?.let { player ->
             if (player.currentPosition > PREVIOUS_RESTART_THRESHOLD_MS) player.seekTo(0L)
-            else player.seekToPreviousMediaItem()
+            else if (player.hasPreviousMediaItem()) player.seekToPreviousMediaItem()
+            else if (player.mediaItemCount > 1) player.seekTo(player.mediaItemCount - 1, 0L)
+            if (player.playerError != null) {
+                player.prepare()
+                player.play()
+            }
         }
     }
 
     fun seekBy(offsetMs: Long) = controller?.let { player ->
+        cancelErrorAutoAdvance()
         val upperBound = player.duration.takeIf { it > 0 } ?: Long.MAX_VALUE
         player.seekTo((player.currentPosition + offsetMs).coerceIn(0L, upperBound))
+    }
+
+    /** 跳转到指定播放进度位置（毫秒），供进度条拖动或歌词行点击跳转调用。 */
+    fun seekTo(positionMs: Long) = controller?.let { player ->
+        cancelErrorAutoAdvance()
+        val upperBound = player.duration.takeIf { it > 0 } ?: Long.MAX_VALUE
+        player.seekTo(positionMs.coerceIn(0L, upperBound))
     }
 
     fun selectQueueItem(queueIndex: Int): PlaybackTransition? {
         val player = controller ?: return null
         if (queueKind != QueueKind.Normal || queueIndex !in 0 until player.mediaItemCount) return null
+        cancelErrorAutoAdvance()
         player.seekTo(queueIndex, 0L)
+        if (player.playerError != null) player.prepare()
         player.play()
         return structuralSnapshot(player)
     }
@@ -507,7 +564,7 @@ class PlaybackController(
         queueWindow = null
         failedDirection = null
         queueError = null
-        val restoreShuffle = playMode == PlayMode.Shuffle
+        val restoreShuffle = desiredPlayMode == PlayMode.Shuffle || playMode == PlayMode.Shuffle
         player.removeMediaItem(queueIndex)
         queueProjector.clear()
         project(player)
@@ -516,7 +573,7 @@ class PlaybackController(
         }
         if (removal.nextCurrentIndex == null) {
             player.stop()
-            playMode = PlayMode.ListRepeat
+            playMode = desiredPlayMode
             shuffleOrderIds = emptyList()
             applyModeLocally(player, playMode)
             project(player)
@@ -524,12 +581,23 @@ class PlaybackController(
         return structuralSnapshot(player)
     }
 
-    fun cyclePlayMode() = setPlayMode(playMode.next())
+    fun cyclePlayMode() {
+        val nextMode = playMode.next()
+        setPlayMode(nextMode, manual = true)
+    }
 
-    fun setPlayMode(mode: PlayMode) {
+    fun setPlayMode(mode: PlayMode, manual: Boolean = true) {
+        if (manual) {
+            desiredPlayMode = mode
+            shuffleRetryJob?.cancel()
+            shuffleRetryJob = null
+            shuffleRetryAttempt = 0
+        }
         val player = controller ?: return
-        if (queueKind != QueueKind.Normal || mode == playMode || pendingShuffle != null) return
+        if (queueKind != QueueKind.Normal) return
+        if (!manual && mode == playMode && pendingShuffle == null && mode != PlayMode.Shuffle) return
         if (mode != PlayMode.Shuffle) {
+            pendingShuffle = null
             playMode = mode
             shuffleOrderIds = emptyList()
             applyModeLocally(player, mode)
@@ -537,15 +605,23 @@ class PlaybackController(
             structuralSnapshot(player)
             return
         }
+        if (pendingShuffle != null && !manual) return
+        activateShuffle(player, persistOnAccept = true)
+    }
+
+    private fun activateShuffle(player: MediaController, persistOnAccept: Boolean) {
         val ids = List(player.mediaItemCount) { index -> player.getMediaItemAt(index).mediaId }
         if (ids.isEmpty() || ids.distinct().size != ids.size) return
-        val proposedRevision = snapshotRevision + 1L
+        val order = stableShuffle(ids, snapshotRevision + 1L)
+        playMode = PlayMode.Shuffle
+        shuffleOrderIds = order
+        project(player)
         requestShuffleActivation(
             player = player,
-            order = stableShuffle(ids, proposedRevision),
-            activationRevision = proposedRevision,
-            fallbackMode = playMode,
-            persistOnAccept = true,
+            order = order,
+            activationRevision = ++nextShuffleActivationId,
+            fallbackMode = PlayMode.ListRepeat,
+            persistOnAccept = persistOnAccept,
             persistFallbackOnReject = false,
         )
     }
@@ -565,7 +641,6 @@ class PlaybackController(
         }
         val request = PendingShuffleActivation(
             generation = generation,
-            baseRevision = snapshotRevision,
             activationRevision = activationRevision,
             canonicalIds = canonical,
             orderIds = order,
@@ -598,7 +673,6 @@ class PlaybackController(
                 val accepted = acknowledgement != null && request.accepts(
                     acknowledgement = acknowledgement,
                     currentGeneration = generation,
-                    currentRevision = snapshotRevision,
                     currentCanonicalIds = List(player.mediaItemCount) { index -> player.getMediaItemAt(index).mediaId },
                 )
                 if (!accepted) {
@@ -607,14 +681,13 @@ class PlaybackController(
                     return@addListener
                 }
                 pendingShuffle = null
+                shuffleRetryAttempt = 0
                 playMode = PlayMode.Shuffle
                 shuffleOrderIds = request.orderIds
                 applyModeLocally(player, PlayMode.Shuffle)
                 project(player)
                 if (request.persistOnAccept) {
-                    check(structuralSnapshot(player)?.revision == request.activationRevision) {
-                        "Shuffle activation revision changed before persistence"
-                    }
+                    structuralSnapshot(player)
                 }
             },
             ContextCompat.getMainExecutor(context),
@@ -622,11 +695,35 @@ class PlaybackController(
     }
 
     private fun fallBackFromShuffle(player: MediaController, mode: PlayMode, persist: Boolean) {
+        if (desiredPlayMode == PlayMode.Shuffle && queueKind == QueueKind.Normal && shuffleRetryAttempt < MAX_SHUFFLE_RETRIES) {
+            scheduleShuffleRetry(player)
+            return
+        }
         playMode = mode.takeUnless { it == PlayMode.Shuffle } ?: PlayMode.ListRepeat
         shuffleOrderIds = emptyList()
         applyModeLocally(player, playMode)
         project(player)
         if (persist) structuralSnapshot(player)
+    }
+
+    private fun scheduleShuffleRetry(player: MediaController) {
+        if (shuffleRetryJob?.isActive == true) return
+        val expectedGeneration = generation
+        shuffleRetryAttempt++
+        shuffleRetryJob = scope.launch {
+            delay(SHUFFLE_RETRY_DELAY_MS)
+            shuffleRetryJob = null
+            if (
+                controller === player &&
+                generation == expectedGeneration &&
+                queueKind == QueueKind.Normal &&
+                desiredPlayMode == PlayMode.Shuffle &&
+                pendingShuffle == null &&
+                player.mediaItemCount > 0
+            ) {
+                activateShuffle(player, persistOnAccept = true)
+            }
+        }
     }
 
     fun enrichCurrentItem(track: Track) {
@@ -660,6 +757,17 @@ class PlaybackController(
         loadQueuePage(direction)
     }
 
+    /** 主动清除普通播放模式下残留的漫游报错提示。 */
+    fun clearRoamError() {
+        if (roamError == null && failedRoamDirection == null) return
+        roamError = null
+        failedRoamDirection = null
+        _state.value = _state.value.copy(
+            roamError = null,
+            canRetryRoam = false,
+        )
+    }
+
     fun clearSession(): PlaybackTransition? {
         val namespace = currentNamespace
         beginStructuralTransition()
@@ -675,7 +783,11 @@ class PlaybackController(
         queueSource = null
         queueWindow = null
         queueKind = QueueKind.Normal
-        playMode = PlayMode.ListRepeat
+        playMode = DEFAULT_PLAY_MODE
+        desiredPlayMode = DEFAULT_PLAY_MODE
+        shuffleRetryJob?.cancel()
+        shuffleRetryJob = null
+        shuffleRetryAttempt = 0
         shuffleOrderIds = emptyList()
         roamWindow = null
         currentRoamId = null
@@ -727,6 +839,7 @@ class PlaybackController(
     }
 
     private fun releaseController() {
+        cancelErrorAutoAdvance()
         ticker?.cancel()
         ticker = null
         controller?.removeListener(listener)
@@ -777,6 +890,9 @@ class PlaybackController(
         } else {
             null
         }
+        if (player.playerError == null && errorAutoAdvanceJob != null) {
+            cancelErrorAutoAdvance()
+        }
         val currentIndex = player.currentMediaItemIndex.coerceAtLeast(0)
         val queueItems = queueProjector.project(player, currentIndex, rebuildQueue)
         _state.value = PlaybackUiState(
@@ -798,8 +914,8 @@ class PlaybackController(
             queueKind = queueKind,
             queueItems = queueItems,
             playMode = playMode,
-            canPrevious = if (queueKind == QueueKind.Roam) currentRoamId != null else player.hasPreviousMediaItem(),
-            canNext = if (queueKind == QueueKind.Roam) currentRoamId != null else player.hasNextMediaItem(),
+            canPrevious = if (queueKind == QueueKind.Roam) currentRoamId != null else player.hasPreviousMediaItem() || player.mediaItemCount > 1,
+            canNext = if (queueKind == QueueKind.Roam) currentRoamId != null else player.hasNextMediaItem() || player.mediaItemCount > 1,
             presentationRevision = presentationRevision,
             nowPlayingIdentity = identity,
             roamBusy = roamJob?.isActive == true || _state.value.roamBusy,
@@ -808,6 +924,7 @@ class PlaybackController(
             error = player.playerError?.let { failure ->
                 PlaybackFailure(failure.errorCode, failure.errorCodeName)
             },
+            errorAutoAdvanceSeconds = if (player.playerError != null) errorAutoAdvanceSeconds else null,
             queueError = queueError,
             canRetryQueue = failedDirection != null && queueWindow?.invalidated == false,
         )
@@ -904,7 +1021,7 @@ class PlaybackController(
                 player.removeMediaItems(from, player.mediaItemCount)
             }
         }
-        val shuffleReapplyPending = playMode == PlayMode.Shuffle
+        val shuffleReapplyPending = desiredPlayMode == PlayMode.Shuffle || playMode == PlayMode.Shuffle || pendingShuffle != null
         val shuffleTransition = if (shuffleReapplyPending) reapplyShuffleAfterQueueMutation(player) else null
         failedDirection = null
         queueError = null
@@ -1010,7 +1127,7 @@ class PlaybackController(
             player.stop()
             player.clearMediaItems()
             queueKind = QueueKind.Normal
-            playMode = PlayMode.ListRepeat
+            playMode = DEFAULT_PLAY_MODE
             shuffleOrderIds = emptyList()
             queueSource = null
             queueWindow = null
@@ -1030,7 +1147,7 @@ class PlaybackController(
             requestShuffleActivation(
                 player = player,
                 order = order,
-                activationRevision = snapshotRevision,
+                activationRevision = ++nextShuffleActivationId,
                 fallbackMode = PlayMode.ListRepeat,
                 persistOnAccept = false,
                 persistFallbackOnReject = true,
@@ -1057,7 +1174,11 @@ class PlaybackController(
         queueSource = null
         queueWindow = null
         queueKind = QueueKind.Normal
-        playMode = PlayMode.ListRepeat
+        playMode = DEFAULT_PLAY_MODE
+        desiredPlayMode = DEFAULT_PLAY_MODE
+        shuffleRetryJob?.cancel()
+        shuffleRetryJob = null
+        shuffleRetryAttempt = 0
         shuffleOrderIds = emptyList()
         roamWindow = null
         currentRoamId = null
@@ -1073,7 +1194,11 @@ class PlaybackController(
 
     private fun beginStructuralTransition(cancelRoam: Boolean = true) {
         generation++
+        cancelErrorAutoAdvance()
         pendingShuffle = null
+        shuffleRetryJob?.cancel()
+        shuffleRetryJob = null
+        shuffleRetryAttempt = 0
         queuePageJob?.cancel()
         queuePageJob = null
         if (cancelRoam) {
@@ -1134,18 +1259,20 @@ class PlaybackController(
     }
 
     private fun reapplyShuffleAfterQueueMutation(player: MediaController): PlaybackTransition? {
+        pendingShuffle = null
         val canonical = List(player.mediaItemCount) { index -> player.getMediaItemAt(index).mediaId }
         val retained = shuffleOrderIds.filter(canonical::contains)
         val added = canonical.filterNot(retained::contains)
         val order = retained + stableShuffle(added, snapshotRevision + 2L)
-        playMode = PlayMode.ListRepeat
-        shuffleOrderIds = emptyList()
-        applyModeLocally(player, playMode)
+        // 队列滑动分页期间保持随机模式不变，避免瞬时退化为 ListRepeat 并被持久化
+        playMode = PlayMode.Shuffle
+        shuffleOrderIds = order
+        applyModeLocally(player, PlayMode.ListRepeat)
         val transition = structuralSnapshot(player)
         requestShuffleActivation(
             player = player,
             order = order,
-            activationRevision = snapshotRevision + 1L,
+            activationRevision = ++nextShuffleActivationId,
             fallbackMode = PlayMode.ListRepeat,
             persistOnAccept = true,
             persistFallbackOnReject = false,
@@ -1153,11 +1280,87 @@ class PlaybackController(
         return transition
     }
 
+    private fun cancelErrorAutoAdvance() {
+        errorAutoAdvanceJob?.cancel()
+        errorAutoAdvanceJob = null
+        if (errorAutoAdvanceSeconds != null) {
+            errorAutoAdvanceSeconds = null
+            if (_state.value.errorAutoAdvanceSeconds != null) {
+                _state.value = _state.value.copy(errorAutoAdvanceSeconds = null)
+            }
+        }
+    }
+
+    /** 播放流异常时启动 5 秒自动切歌倒计时（移植上游社区 PR #14），避免息屏后台播放因单曲网络抖动整夜停摆。 */
+    private fun scheduleErrorAutoAdvanceIfPossible(error: PlaybackException) {
+        cancelErrorAutoAdvance()
+        if (PlaybackFailure(error.errorCode, error.errorCodeName).requiresSessionVerification) return
+        val player = controller ?: return
+        val canAdvance = when (queueKind) {
+            QueueKind.Roam -> currentRoamId != null
+            QueueKind.Normal -> player.mediaItemCount > 1
+        }
+        if (!canAdvance) return
+        val expectedGeneration = generation
+        val failedMediaId = player.currentMediaItem?.mediaId
+        errorAutoAdvanceSeconds = ERROR_AUTO_ADVANCE_SECONDS
+        errorAutoAdvanceJob = scope.launch {
+            for (remaining in ERROR_AUTO_ADVANCE_SECONDS downTo 1) {
+                if (
+                    controller !== player ||
+                    generation != expectedGeneration ||
+                    player.playerError == null ||
+                    player.currentMediaItem?.mediaId != failedMediaId
+                ) {
+                    errorAutoAdvanceSeconds = null
+                    return@launch
+                }
+                errorAutoAdvanceSeconds = remaining
+                _state.value = _state.value.copy(errorAutoAdvanceSeconds = remaining)
+                delay(1_000L)
+            }
+            errorAutoAdvanceSeconds = null
+            errorAutoAdvanceJob = null
+            if (
+                controller !== player ||
+                generation != expectedGeneration ||
+                player.playerError == null ||
+                player.currentMediaItem?.mediaId != failedMediaId
+            ) {
+                return@launch
+            }
+            if (queueKind == QueueKind.Roam) {
+                advanceRoam(RoamDirection.Next)
+            } else if (player.mediaItemCount > 1) {
+                if (player.hasNextMediaItem()) {
+                    player.seekToNextMediaItem()
+                } else {
+                    player.seekTo(0, 0L)
+                }
+                player.prepare()
+                player.play()
+            }
+        }
+    }
+
     private fun checkpointSnapshot(player: Player, force: Boolean = false) {
         val now = System.currentTimeMillis()
-        if (!force && now - lastSnapshotAt < SNAPSHOT_INTERVAL_MS) return
+        if (!force) {
+            if (!player.isPlaying) return
+            if (now - lastSnapshotAt < SNAPSHOT_INTERVAL_MS) return
+            val currentMediaId = player.currentMediaItem?.mediaId
+            val currentPos = player.currentPosition.coerceAtLeast(0L)
+            if (
+                currentMediaId == lastCheckpointMediaId &&
+                kotlin.math.abs(currentPos - lastCheckpointPositionMs) < 1_000L
+            ) {
+                return
+            }
+        }
         if (pendingShuffle != null) return
         lastSnapshotAt = now
+        lastCheckpointMediaId = player.currentMediaItem?.mediaId
+        lastCheckpointPositionMs = player.currentPosition.coerceAtLeast(0L)
         val namespace = currentNamespace ?: return
         val revision = ++snapshotRevision
         snapshotPersistence.enqueueCheckpoint(
@@ -1175,6 +1378,8 @@ class PlaybackController(
         playIntentOverride: PlaybackPlayIntent? = null,
     ): PlaybackTransition? {
         lastSnapshotAt = System.currentTimeMillis()
+        lastCheckpointMediaId = player.currentMediaItem?.mediaId
+        lastCheckpointPositionMs = player.currentPosition.coerceAtLeast(0L)
         val namespace = currentNamespace ?: return null
         val revision = ++snapshotRevision
         val request = PlaybackSnapshotWriteRequest(
@@ -1215,7 +1420,7 @@ class PlaybackController(
         val snapshot = encoded?.let { PlaybackSnapshotCodec.decode(it, legacyFrozen) } ?: return
         if (snapshot.items.isEmpty()) return
         applySnapshot(player, snapshot)
-        player.pause()
+        if (autoPlayOnLaunch()) player.play() else player.pause()
         if (snapshot.legacy) structuralSnapshot(player)?.awaitCommitted()
     }
 
@@ -1229,26 +1434,46 @@ class PlaybackController(
         queueSource = snapshot.source
         queueWindow = snapshot.window
         queueKind = snapshot.kind
-        val restoreShuffle = snapshot.kind == QueueKind.Normal && snapshot.mode == PlayMode.Shuffle
-        playMode = if (restoreShuffle) PlayMode.ListRepeat else snapshot.mode
-        shuffleOrderIds = if (restoreShuffle) emptyList() else snapshot.shuffleOrder
+        // 历史快照里保存的 ListRepeat 是旧默认值，升级为新默认模式（随机播放）。
+        val restoredMode = if (snapshot.mode == PlayMode.ListRepeat) DEFAULT_PLAY_MODE else snapshot.mode
+        if (snapshot.kind == QueueKind.Normal) {
+            desiredPlayMode = restoredMode
+        }
+        val restoreShuffle = snapshot.kind == QueueKind.Normal && restoredMode == PlayMode.Shuffle
+        val canonical = List(player.mediaItemCount) { index -> player.getMediaItemAt(index).mediaId }
+        val order = if (restoreShuffle) {
+            snapshot.shuffleOrder.takeIf {
+                it.isNotEmpty() && it.size == canonical.size && it.toSet() == canonical.toSet()
+            } ?: stableShuffle(canonical, snapshot.revision + 1L)
+        } else {
+            snapshot.shuffleOrder
+        }
+        playMode = restoredMode
+        shuffleOrderIds = order
         roamWindow = snapshot.roamWindow
         currentRoamId = snapshot.currentRoamId
         frozenQueueSnapshot = snapshot.frozen
         snapshotRevision = maxOf(snapshotRevision, snapshot.revision)
         player.prepare()
-        applyModeLocally(player, if (queueKind == QueueKind.Roam) PlayMode.Sequence else playMode)
+        applyModeLocally(
+            player,
+            when {
+                queueKind == QueueKind.Roam -> PlayMode.Sequence
+                restoreShuffle -> PlayMode.ListRepeat
+                else -> playMode
+            },
+        )
         if (restoreShuffle && activatePersistedShuffle) {
             requestShuffleActivation(
                 player = player,
-                order = snapshot.shuffleOrder,
-                activationRevision = snapshot.revision,
+                order = order,
+                activationRevision = ++nextShuffleActivationId,
                 fallbackMode = PlayMode.ListRepeat,
                 persistOnAccept = false,
-                persistFallbackOnReject = true,
+                persistFallbackOnReject = false,
             )
         }
-        return snapshot.shuffleOrder.takeIf { restoreShuffle }
+        return order.takeIf { restoreShuffle }
     }
 
     private fun mediaExtras(audioFormat: String?, coverId: String?, durationMs: Long?): Bundle = Bundle().apply {
@@ -1300,8 +1525,12 @@ class PlaybackController(
         const val PREFETCH_DISTANCE = 15
         const val MAX_QUEUE_ITEMS = 250
         const val PROGRESS_TICK_MS = 250L
-        const val SNAPSHOT_INTERVAL_MS = 5_000L
+        // 降低周期性进度落盘频率（5s -> 30s，且暂停态不刷盘），大幅减少音箱 eMMC 闪存写放大
+        const val SNAPSHOT_INTERVAL_MS = 30_000L
+        const val ERROR_AUTO_ADVANCE_SECONDS = 5
         const val PREVIOUS_RESTART_THRESHOLD_MS = 3_000L
+        const val SHUFFLE_RETRY_DELAY_MS = 150L
+        const val MAX_SHUFFLE_RETRIES = 5
         val QUEUE_RETRY_DELAYS = longArrayOf(500L, 1_000L, 2_000L)
     }
 }

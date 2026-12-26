@@ -234,17 +234,28 @@ abstract class AppDatabase : RoomDatabase() {
                     if (autoVacuum != AUTO_VACUUM_INCREMENTAL) {
                         db.execSQL("PRAGMA auto_vacuum=INCREMENTAL")
                         db.execSQL("VACUUM")
+                    } else {
+                        // 启动时自动回收历史高频快照累积的 SQLite 空闲页并截断 WAL，释放 eMMC 存储占用
+                        val freelistCount = db.query("PRAGMA freelist_count").use { cursor ->
+                            if (cursor.moveToFirst()) cursor.getInt(0) else 0
+                        }
+                        if (freelistCount > STARTUP_VACUUM_FREELIST_THRESHOLD) {
+                            db.query("PRAGMA wal_checkpoint(TRUNCATE)").use { it.moveToFirst() }
+                            db.query("PRAGMA incremental_vacuum($freelistCount)").use { it.moveToFirst() }
+                            db.query("PRAGMA wal_checkpoint(TRUNCATE)").use { it.moveToFirst() }
+                        }
                     }
                     val pageSize = db.query("PRAGMA page_size").use { cursor ->
                         if (cursor.moveToFirst()) cursor.getLong(0) else 4_096L
                     }
-                    db.query("PRAGMA max_page_count=${MAX_DATABASE_BYTES / pageSize}").close()
-                    db.query("PRAGMA journal_size_limit=2097152").close()
-                    db.query("PRAGMA wal_autocheckpoint=256").close()
+                    db.query("PRAGMA max_page_count=${MAX_DATABASE_BYTES / pageSize}").use { it.moveToFirst() }
+                    db.query("PRAGMA journal_size_limit=2097152").use { it.moveToFirst() }
+                    db.query("PRAGMA wal_autocheckpoint=256").use { it.moveToFirst() }
                 }
             })
             .build()
 
         private const val AUTO_VACUUM_INCREMENTAL = 2
+        private const val STARTUP_VACUUM_FREELIST_THRESHOLD = 256
     }
 }

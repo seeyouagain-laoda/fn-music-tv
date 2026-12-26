@@ -148,6 +148,7 @@ import kotlinx.coroutines.yield
 import kotlinx.coroutines.withContext
 import kotlin.math.pow
 import kotlin.math.sqrt
+import kotlin.random.Random
 
 private val LocalAuthenticatedDependencies = staticCompositionLocalOf<AuthenticatedAppDependencies> {
     error("Missing authenticated app dependencies")
@@ -168,6 +169,7 @@ internal fun AuthenticatedApp(
 ) {
     var stack by remember(session.user.guid) { mutableStateOf(listOf<LibraryRoute>(LibraryRoute.Home)) }
     var lastHomeBackAt by remember(session.user.guid) { mutableStateOf(0L) }
+    var bottomBarQueueVisible by remember(session.user.guid) { mutableStateOf(false) }
     val route = stack.last()
     val context = LocalContext.current
     val stateHolder = rememberSaveableStateHolder()
@@ -177,10 +179,25 @@ internal fun AuthenticatedApp(
     }
     val routeStateLifecycle = remember(session.user.guid) { LibraryRouteStateLifecycle() }
     val playerVisualContinuity = remember(session.user.guid) { PlayerVisualContinuity() }
-    val open: (LibraryRoute) -> Unit = { stack = stack + it }
-    val root: (LibraryRoute) -> Unit = { stack = listOf(it) }
-    val back: () -> Unit = { if (stack.size > 1) stack = stack.dropLast(1) }
+    val open: (LibraryRoute) -> Unit = {
+        bottomBarQueueVisible = false
+        stack = stack + it
+    }
+    val root: (LibraryRoute) -> Unit = {
+        bottomBarQueueVisible = false
+        stack = listOf(it)
+    }
+    val back: () -> Unit = {
+        if (bottomBarQueueVisible) {
+            bottomBarQueueVisible = false
+        } else if (stack.size > 1) {
+            stack = stack.dropLast(1)
+        }
+    }
     LaunchedEffect(route) {
+        if (route is LibraryRoute.Player) {
+            bottomBarQueueVisible = false
+        }
         container.updateController.setAutomaticPromptAllowed(route !is LibraryRoute.Player)
     }
     DisposableEffect(container.updateController) {
@@ -195,9 +212,10 @@ internal fun AuthenticatedApp(
     }
     BackHandler {
         when {
+            bottomBarQueueVisible -> bottomBarQueueVisible = false
             stack.size > 1 -> stack = stack.dropLast(1)
-            route == LibraryRoute.My -> root(LibraryRoute.Home)
-            route == LibraryRoute.Home -> {
+            route != LibraryRoute.Home -> root(LibraryRoute.Home)
+            else -> {
                 val now = SystemClock.elapsedRealtime()
                 if (isHomeBackConfirmed(lastHomeBackAt, now)) {
                     lastHomeBackAt = 0L
@@ -220,119 +238,707 @@ internal fun AuthenticatedApp(
             LocalAuthenticatedDependencies provides container,
             LocalLibraryRetainedState provides retainedState,
         ) {
-            when (route) {
-        LibraryRoute.Home -> BrowseHome(
-            container,
-            playback,
-            onMy = { root(LibraryRoute.My) },
-            onPlaylist = { open(LibraryRoute.PlaylistDetail(it)) },
-            onFavorites = { open(LibraryRoute.Favorites) },
-            onAll = { open(LibraryRoute.AllPlaylists) },
-            onPlayer = { open(LibraryRoute.Player(null)) },
-        )
-        LibraryRoute.My -> BrowseMy(
-            container,
-            session,
-            playback,
-            onHome = { root(LibraryRoute.Home) },
-            onArtists = { open(LibraryRoute.Artists) },
-            onAlbums = { open(LibraryRoute.Albums) },
-            onAllTracks = { open(LibraryRoute.AllTracks) },
-            onArtist = { open(LibraryRoute.ArtistDetail(it)) },
-            onAlbum = { open(LibraryRoute.AlbumDetail(it)) },
-            onSettings = { open(LibraryRoute.Settings) },
-            onPlayer = { open(LibraryRoute.Player(null)) },
-        )
-        LibraryRoute.AllPlaylists -> AllPlaylists(container, onOpen = { open(LibraryRoute.PlaylistDetail(it)) })
-        is LibraryRoute.PlaylistDetail -> TrackCollection(
-            container = container,
-            stateKey = "playlist:${route.playlist.guid.value}:tracks",
-            title = route.playlist.name,
-            coverId = route.playlist.coverId,
-            loader = { container.musicRepository.playlistTracks(route.playlist.guid.value, it) },
-            queueSource = { sort -> QueueSource.Playlist(route.playlist.guid.value, sort) },
-            onPlayer = { open(LibraryRoute.Player(it)) },
-            detailHeader = TrackDetailHeader(
-                kind = "歌单",
-                declaredTrackCount = route.playlist.trackCount,
-                onBack = back,
-            ),
-        )
-        LibraryRoute.Artists -> ArtistGrid(container, onOpen = { open(LibraryRoute.ArtistDetail(it)) })
-        LibraryRoute.Albums -> AlbumGrid(container, onOpen = { open(LibraryRoute.AlbumDetail(it)) })
-        LibraryRoute.AllTracks -> TrackCollection(
-            container = container,
-            stateKey = "all-tracks",
-            title = "全部歌曲",
-            coverId = null,
-            loader = container.musicRepository::allTracks,
-            queueSource = QueueSource::LibraryAllTracks,
-            onPlayer = { open(LibraryRoute.Player(it)) },
-            detailHeader = TrackDetailHeader(
-                kind = "音乐库",
-                artworkFallback = CollectionArtworkFallback.Collection,
-                onBack = back,
-            ),
-            primaryAction = TrackCollectionPrimaryAction.StartRoam {
-                open(LibraryRoute.Player(null))
-            },
-        )
-        LibraryRoute.Favorites -> {
-            val favoriteState by container.musicRepository.favoriteState.collectAsStateWithLifecycle()
-            TrackCollection(
-                container = container,
-                stateKey = "favorites:tracks",
-                title = "收藏",
-                loader = container.musicRepository::favoriteTracks,
-                queueSource = QueueSource::Favorites,
-                onPlayer = { open(LibraryRoute.Player(it)) },
-                detailHeader = TrackDetailHeader(
-                    kind = "收藏",
-                    artworkFallback = CollectionArtworkFallback.Favorites,
+            if (route is LibraryRoute.Player) {
+                ImmersivePlayer(
+                    container = container,
+                    playback = playback,
+                    visualContinuity = playerVisualContinuity,
                     onBack = back,
-                ),
-                contentRevision = favoriteState.revision,
-                emptyMessage = "还没有收藏歌曲",
-            )
-        }
-        is LibraryRoute.ArtistDetail -> ArtistDetail(
-            container = container,
-            artist = route.artist,
-            onBack = back,
-            onAlbum = { open(LibraryRoute.AlbumDetail(it)) },
-            onPlayer = { open(LibraryRoute.Player(it)) },
-        )
-        is LibraryRoute.AlbumDetail -> TrackCollection(
-            container = container,
-            stateKey = "album:${route.album.guid.value}:tracks",
-            title = route.album.name,
-            subtitle = route.album.artistName.orEmpty(),
-            coverId = route.album.coverId,
-            loader = { container.musicRepository.albumTracks(route.album.guid.value, it) },
-            queueSource = { sort -> QueueSource.Album(route.album.guid.value, sort) },
-            onPlayer = { open(LibraryRoute.Player(it)) },
-            detailHeader = TrackDetailHeader(
-                kind = "专辑",
-                extraMetadata = route.album.releaseDate,
-                declaredTrackCount = route.album.trackCount,
-                onBack = back,
-            ),
-        )
-        is LibraryRoute.Player -> ImmersivePlayer(
-            container = container,
-            playback = playback,
-            visualContinuity = playerVisualContinuity,
-            onExitRoam = {
-                retainedScope.launch {
-                    stack = if (container.playbackController.exitRoamDurably()) {
-                        stack.dropLast(1) + LibraryRoute.Player(null)
-                    } else {
-                        listOf(LibraryRoute.Home)
+                    onExitRoam = {
+                        retainedScope.launch {
+                            stack = if (container.playbackController.exitRoamDurably()) {
+                                stack.dropLast(1) + LibraryRoute.Player(null)
+                            } else {
+                                listOf(LibraryRoute.Home)
+                            }
+                        }
+                    },
+                )
+            } else {
+                Box(Modifier.fillMaxSize().background(FnColors.Background)) {
+                    Column(Modifier.fillMaxSize()) {
+                        QqTopNavBar(
+                            currentRoute = route,
+                            canGoBack = stack.size > 1,
+                            username = session.user.username,
+                            onBack = back,
+                            onNavigateRoot = root,
+                            onOpenSettings = {
+                                if (route != LibraryRoute.Settings) open(LibraryRoute.Settings)
+                            },
+                            onOpenMy = {
+                                if (route != LibraryRoute.My) root(LibraryRoute.My)
+                            },
+                        )
+                        Box(Modifier.weight(1f).fillMaxWidth()) {
+                            when (route) {
+                                LibraryRoute.Home -> BrowseHome(
+                                    container = container,
+                                    playback = playback,
+                                    onMy = { root(LibraryRoute.My) },
+                                    onPlaylist = { open(LibraryRoute.PlaylistDetail(it)) },
+                                    onFavorites = { root(LibraryRoute.Favorites) },
+                                    onAll = { root(LibraryRoute.AllTracks) },
+                                    onPlayer = { open(LibraryRoute.Player(null)) },
+                                )
+                                LibraryRoute.Search -> SearchScreen(
+                                    container = container,
+                                    playback = playback,
+                                    onOpenArtist = { open(LibraryRoute.ArtistDetail(it)) },
+                                    onOpenAlbum = { open(LibraryRoute.AlbumDetail(it)) },
+                                    onOpenPlayer = { open(LibraryRoute.Player(it)) },
+                                )
+                                LibraryRoute.My -> BrowseMy(
+                                    container = container,
+                                    session = session,
+                                    playback = playback,
+                                    onHome = { root(LibraryRoute.Home) },
+                                    onArtists = { open(LibraryRoute.Artists) },
+                                    onAlbums = { open(LibraryRoute.Albums) },
+                                    onAllTracks = { open(LibraryRoute.AllTracks) },
+                                    onArtist = { open(LibraryRoute.ArtistDetail(it)) },
+                                    onAlbum = { open(LibraryRoute.AlbumDetail(it)) },
+                                    onSettings = { open(LibraryRoute.Settings) },
+                                    onPlayer = { open(LibraryRoute.Player(null)) },
+                                )
+                                LibraryRoute.AllPlaylists -> AllPlaylists(container, onOpen = { open(LibraryRoute.PlaylistDetail(it)) })
+                                is LibraryRoute.PlaylistDetail -> TrackCollection(
+                                    container = container,
+                                    stateKey = "playlist:${route.playlist.guid.value}:tracks",
+                                    title = route.playlist.name,
+                                    coverId = route.playlist.coverId,
+                                    loader = { container.musicRepository.playlistTracks(route.playlist.guid.value, it) },
+                                    queueSource = { sort -> QueueSource.Playlist(route.playlist.guid.value, sort) },
+                                    onPlayer = { open(LibraryRoute.Player(it)) },
+                                    detailHeader = TrackDetailHeader(
+                                        kind = "歌单",
+                                        declaredTrackCount = route.playlist.trackCount,
+                                        onBack = back,
+                                    ),
+                                )
+                                LibraryRoute.Artists -> ArtistGrid(container, onOpen = { open(LibraryRoute.ArtistDetail(it)) })
+                                LibraryRoute.Albums -> AlbumGrid(container, onOpen = { open(LibraryRoute.AlbumDetail(it)) })
+                                LibraryRoute.AllTracks -> TrackCollection(
+                                    container = container,
+                                    stateKey = "all-tracks",
+                                    title = "全部歌曲",
+                                    coverId = null,
+                                    loader = container.musicRepository::allTracks,
+                                    queueSource = QueueSource::LibraryAllTracks,
+                                    onPlayer = { open(LibraryRoute.Player(it)) },
+                                    detailHeader = TrackDetailHeader(
+                                        kind = "音乐库",
+                                        artworkFallback = CollectionArtworkFallback.Collection,
+                                        onBack = back,
+                                    ),
+                                    primaryAction = TrackCollectionPrimaryAction.StartRoam {
+                                        open(LibraryRoute.Player(null))
+                                    },
+                                )
+                                LibraryRoute.Favorites -> {
+                                    val favoriteState by container.musicRepository.favoriteState.collectAsStateWithLifecycle()
+                                    TrackCollection(
+                                        container = container,
+                                        stateKey = "favorites:tracks",
+                                        title = "我喜欢的音乐",
+                                        loader = container.musicRepository::favoriteTracks,
+                                        queueSource = QueueSource::Favorites,
+                                        onPlayer = { open(LibraryRoute.Player(it)) },
+                                        detailHeader = TrackDetailHeader(
+                                            kind = "收藏歌单",
+                                            artworkFallback = CollectionArtworkFallback.Favorites,
+                                            onBack = back,
+                                        ),
+                                        contentRevision = favoriteState.revision,
+                                        emptyMessage = "还没有收藏歌曲",
+                                    )
+                                }
+                                is LibraryRoute.ArtistDetail -> ArtistDetail(
+                                    container = container,
+                                    artist = route.artist,
+                                    onBack = back,
+                                    onAlbum = { open(LibraryRoute.AlbumDetail(it)) },
+                                    onPlayer = { open(LibraryRoute.Player(it)) },
+                                )
+                                is LibraryRoute.AlbumDetail -> TrackCollection(
+                                    container = container,
+                                    stateKey = "album:${route.album.guid.value}:tracks",
+                                    title = route.album.name,
+                                    subtitle = route.album.artistName.orEmpty(),
+                                    coverId = route.album.coverId,
+                                    loader = { container.musicRepository.albumTracks(route.album.guid.value, it) },
+                                    queueSource = { sort -> QueueSource.Album(route.album.guid.value, sort) },
+                                    onPlayer = { open(LibraryRoute.Player(it)) },
+                                    detailHeader = TrackDetailHeader(
+                                        kind = "专辑",
+                                        extraMetadata = route.album.releaseDate,
+                                        declaredTrackCount = route.album.trackCount,
+                                        onBack = back,
+                                    ),
+                                )
+                                LibraryRoute.Settings -> SettingsScreen(container, onBack = back)
+                                is LibraryRoute.Player -> Unit
+                            }
+                        }
+                        PersistentBottomPlayerBar(
+                            container = container,
+                            playback = playback,
+                            onOpenPlayer = { open(LibraryRoute.Player(null)) },
+                            onToggleQueue = {
+                                if (playback.queueItems.isEmpty()) {
+                                    Toast.makeText(context, "当前播放队列为空", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    bottomBarQueueVisible = !bottomBarQueueVisible
+                                }
+                            },
+                            onStartRoam = {
+                                retainedScope.launch {
+                                    if (!container.playbackController.startRoam()) {
+                                        val err = container.playbackController.state.value.roamError
+                                        Toast.makeText(context, err?.let(::appErrorMessage) ?: "漫游启动失败，请重试", Toast.LENGTH_SHORT).show()
+                                        container.playbackController.clearRoamError()
+                                    }
+                                }
+                            },
+                        )
+                    }
+                    if (bottomBarQueueVisible) {
+                        PlaybackQueueOverlay(
+                            items = playback.queueItems,
+                            loadedCount = playback.loadedPlayableCount,
+                            queueError = playback.queueError,
+                            canRetry = playback.canRetryQueue,
+                            onRetry = container.playbackController::retryQueuePage,
+                            onSelect = container.playbackController::selectQueueItem,
+                            onRemove = container.playbackController::removeQueueItem,
+                            onInteraction = {},
+                            onClose = { bottomBarQueueVisible = false },
+                        )
                     }
                 }
-            },
+            }
+        }
+    }
+}
+
+/** QQ 音乐风格顶部主导航栏：左侧返回/Logo，中间高频视图直达 Tab，右侧设置与账号入口。 */
+@Composable
+private fun QqTopNavBar(
+    currentRoute: LibraryRoute,
+    canGoBack: Boolean,
+    username: String,
+    onBack: () -> Unit,
+    onNavigateRoot: (LibraryRoute) -> Unit,
+    onOpenSettings: () -> Unit,
+    onOpenMy: () -> Unit,
+) {
+    Column(Modifier.fillMaxWidth().background(FnColors.Surface)) {
+        Row(
+            Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 24.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (canGoBack) {
+                    QqTopPillButton(
+                        label = "‹ 返回",
+                        selected = false,
+                        onClick = onBack,
+                    )
+                } else {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Box(
+                            Modifier
+                                .size(30.dp)
+                                .background(FnColors.Emerald, CircleShape),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("♫", color = FnColors.Background, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                        }
+                        Text("回声台", color = FnColors.Text, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+                Spacer(Modifier.width(8.dp))
+                QqTopPillButton(
+                    label = "发现曲库",
+                    selected = currentRoute == LibraryRoute.Home,
+                    onClick = { onNavigateRoot(LibraryRoute.Home) },
+                )
+                QqTopPillButton(
+                    label = "我喜欢",
+                    selected = currentRoute == LibraryRoute.Favorites,
+                    onClick = { onNavigateRoot(LibraryRoute.Favorites) },
+                )
+                QqTopPillButton(
+                    label = "歌手",
+                    selected = currentRoute == LibraryRoute.Artists || currentRoute is LibraryRoute.ArtistDetail,
+                    onClick = { onNavigateRoot(LibraryRoute.Artists) },
+                )
+                QqTopPillButton(
+                    label = "专辑",
+                    selected = currentRoute == LibraryRoute.Albums || currentRoute is LibraryRoute.AlbumDetail,
+                    onClick = { onNavigateRoot(LibraryRoute.Albums) },
+                )
+                QqTopPillButton(
+                    label = "歌单",
+                    selected = currentRoute == LibraryRoute.AllPlaylists || currentRoute is LibraryRoute.PlaylistDetail,
+                    onClick = { onNavigateRoot(LibraryRoute.AllPlaylists) },
+                )
+                QqTopPillButton(
+                    label = "搜索",
+                    selected = currentRoute == LibraryRoute.Search,
+                    onClick = { onNavigateRoot(LibraryRoute.Search) },
+                )
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                QqTopPillButton(
+                    label = username.ifBlank { "我的" },
+                    selected = currentRoute == LibraryRoute.My,
+                    onClick = onOpenMy,
+                )
+                QqTopPillButton(
+                    label = "设置",
+                    selected = currentRoute == LibraryRoute.Settings,
+                    onClick = onOpenSettings,
+                )
+            }
+        }
+        Box(Modifier.fillMaxWidth().height(1.dp).background(FnColors.Divider))
+    }
+}
+
+@Composable
+private fun QqTopPillButton(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val shape = RoundedCornerShape(999.dp)
+    Button(
+        onClick = onClick,
+        modifier = Modifier.height(38.dp).semantics { this.selected = selected },
+        shape = ButtonDefaults.shape(shape, shape, shape, shape, shape),
+        scale = ButtonDefaults.scale(focusedScale = 1.03f),
+        colors = ButtonDefaults.colors(
+            containerColor = if (selected) FnColors.EmeraldSoft else Color.Transparent,
+            contentColor = if (selected) FnColors.Emerald else FnColors.Muted,
+            focusedContainerColor = if (selected) FnColors.EmeraldSoft else Color.White.copy(alpha = 0.08f),
+            focusedContentColor = if (selected) FnColors.Emerald else FnColors.Text,
+            pressedContainerColor = FnColors.EmeraldSoft,
+            pressedContentColor = FnColors.Emerald,
+        ),
+        border = ButtonDefaults.border(
+            border = Border(
+                BorderStroke(if (selected) 1.dp else 0.dp, if (selected) FnColors.Emerald.copy(alpha = 0.45f) else Color.Transparent),
+                shape = shape,
+            ),
+            focusedBorder = Border(BorderStroke(1.2.dp, FnColors.Emerald), shape = shape),
+            pressedBorder = Border(BorderStroke(1.2.dp, FnColors.Emerald), shape = shape),
+        ),
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+    ) {
+        Text(
+            label,
+            fontSize = 14.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+            maxLines = 1,
         )
-                LibraryRoute.Settings -> SettingsScreen(container)
+    }
+}
+
+/** QQ 音乐风格全站常驻底部播放状态栏：顶边绿色实时进度条 + 左侧封面歌名跳转歌词页 + 右侧直接控播/收藏/模式/队列。 */
+@Composable
+private fun PersistentBottomPlayerBar(
+    container: AuthenticatedAppDependencies,
+    playback: PlaybackUiState,
+    onOpenPlayer: () -> Unit,
+    onToggleQueue: () -> Unit,
+    onStartRoam: () -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val favoriteLibraryState by container.musicRepository.favoriteState.collectAsStateWithLifecycle()
+    val currentFavorite = favoriteLibraryState.statuses[playback.mediaId] ?: false
+    val favoritePending = playback.mediaId in favoriteLibraryState.pending
+    val roaming = playback.queueKind == QueueKind.Roam
+    val progressState = container.playbackController.progress.collectAsStateWithLifecycle()
+
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .height(78.dp)
+            .background(Color(0xFF14181D)),
+    ) {
+        // 顶部 3dp 实时进度条（仅进度条自身订阅 State，不引发控制按钮重组）
+        BottomBarProgressStrip(progressState)
+        if (!playback.hasMedia) {
+            Row(
+                Modifier.fillMaxSize().padding(horizontal = 24.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Box(
+                        Modifier.size(46.dp).background(FnColors.EmeraldSoft, RoundedCornerShape(10.dp)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("♫", color = FnColors.Emerald, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                    }
+                    Column(verticalArrangement = Arrangement.Center) {
+                        Text("回声台 · 准备就绪", color = FnColors.Text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                        Text("点击上方任意歌曲即刻开始播放", color = FnColors.Muted, fontSize = 12.sp)
+                    }
+                }
+                Button(
+                    onClick = onStartRoam,
+                    modifier = Modifier.height(42.dp),
+                    shape = ButtonDefaults.shape(RoundedCornerShape(999.dp), RoundedCornerShape(999.dp), RoundedCornerShape(999.dp), RoundedCornerShape(999.dp), RoundedCornerShape(999.dp)),
+                    colors = ButtonDefaults.colors(
+                        containerColor = FnColors.Emerald,
+                        contentColor = FnColors.Background,
+                        focusedContainerColor = FnColors.EmeraldDeep,
+                        focusedContentColor = FnColors.Background,
+                    ),
+                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 0.dp),
+                ) {
+                    Text("开启私人漫游", fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+        } else {
+            Row(
+                Modifier.fillMaxSize().padding(horizontal = 20.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                // 左侧歌名封面区域：点击直接进入全屏歌词播放页
+                val infoShape = RoundedCornerShape(10.dp)
+                Button(
+                    onClick = onOpenPlayer,
+                    modifier = Modifier.weight(1f).height(58.dp).semantics {
+                        contentDescription = "打开全屏歌词：${playback.title}"
+                    },
+                    shape = ButtonDefaults.shape(infoShape, infoShape, infoShape, infoShape, infoShape),
+                    scale = ButtonDefaults.scale(focusedScale = 1.01f),
+                    colors = ButtonDefaults.colors(
+                        containerColor = Color.Transparent,
+                        contentColor = FnColors.Text,
+                        focusedContainerColor = Color.White.copy(alpha = 0.06f),
+                        focusedContentColor = FnColors.Text,
+                        pressedContainerColor = Color.White.copy(alpha = 0.10f),
+                        pressedContentColor = FnColors.Text,
+                    ),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                ) {
+                    val barCover = playback.coverId
+                    Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
+                        if (barCover != null) {
+                            RemoteArtwork(
+                                container = container,
+                                coverId = barCover,
+                                variant = CoverVariant.Compact,
+                                modifier = Modifier.size(48.dp),
+                                shape = RoundedCornerShape(8.dp),
+                                contentScale = ContentScale.Crop,
+                                placeholderContent = { BottomBarArtworkFallback(playback.title) },
+                            )
+                        } else {
+                            BottomBarArtworkFallback(playback.title)
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.Center) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Box(
+                                    Modifier
+                                        .size(7.dp)
+                                        .background(if (playback.isPlaying) FnColors.Emerald else FnColors.Muted, CircleShape),
+                                )
+                                Text(
+                                    playback.title.ifBlank { "正在播放" },
+                                    color = FnColors.Text,
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                if (playback.audioFormat.isNotBlank()) {
+                                    Text(
+                                        playback.audioFormat,
+                                        color = FnColors.Emerald,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier
+                                            .border(1.dp, FnColors.Emerald.copy(alpha = 0.45f), RoundedCornerShape(3.dp))
+                                            .padding(horizontal = 4.dp, vertical = 1.dp),
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(2.dp))
+                            BottomBarSubtitleWithTime(
+                                artist = playback.artist.ifBlank { "未知歌手" },
+                                progressState = progressState,
+                            )
+                        }
+                        Text("  展开歌词 ›", color = FnColors.Muted, fontSize = 12.sp, maxLines = 1)
+                    }
+                }
+                Spacer(Modifier.width(10.dp))
+                // 右侧触控快捷控制条
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    BottomBarIconButton(
+                        glyph = if (currentFavorite) BottomBarGlyph.HeartFilled else BottomBarGlyph.HeartOutline,
+                        tint = if (currentFavorite) Color(0xFFFF4D67) else FnColors.Text,
+                        description = if (currentFavorite) "取消收藏" else "收藏",
+                        enabled = playback.mediaId.isNotBlank() && !favoritePending,
+                        onClick = {
+                            val guid = playback.mediaId
+                            if (guid.isNotBlank() && !favoritePending) {
+                                scope.launch {
+                                    container.musicRepository.toggleFavorite(guid, currentFavorite).onFailure {
+                                        Toast.makeText(context, "收藏操作失败", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            }
+                        },
+                    )
+                    if (!roaming) {
+                        BottomBarTextButton(
+                            label = when (playback.playMode) {
+                                PlayMode.Shuffle -> "随机"
+                                PlayMode.ListRepeat -> "循环"
+                                PlayMode.SingleRepeat -> "单曲"
+                                PlayMode.Sequence -> "顺序"
+                            },
+                            onClick = { container.playbackController.cyclePlayMode() },
+                        )
+                    } else {
+                        BottomBarTextButton(
+                            label = "漫游中",
+                            accent = true,
+                            onClick = {
+                                scope.launch { container.playbackController.exitRoamDurably() }
+                            },
+                        )
+                    }
+                    BottomBarIconButton(
+                        glyph = BottomBarGlyph.Previous,
+                        tint = if (playback.canPrevious && !playback.roamBusy) FnColors.Text else FnColors.Muted.copy(alpha = 0.4f),
+                        description = "上一首",
+                        enabled = playback.canPrevious && !playback.roamBusy,
+                        onClick = { container.playbackController.previous() },
+                    )
+                    // 居中 QQ 音乐翡翠绿圆形大播放键
+                    val playShape = CircleShape
+                    Button(
+                        onClick = { container.playbackController.playPause() },
+                        modifier = Modifier.size(50.dp).semantics {
+                            contentDescription = if (playback.isPlaying) "暂停" else "播放"
+                        },
+                        shape = ButtonDefaults.shape(playShape, playShape, playShape, playShape, playShape),
+                        scale = ButtonDefaults.scale(focusedScale = 1.06f),
+                        colors = ButtonDefaults.colors(
+                            containerColor = FnColors.Emerald,
+                            contentColor = FnColors.Background,
+                            focusedContainerColor = FnColors.EmeraldDeep,
+                            focusedContentColor = FnColors.Background,
+                            pressedContainerColor = FnColors.EmeraldDeep,
+                            pressedContentColor = FnColors.Background,
+                        ),
+                        contentPadding = PaddingValues(0.dp),
+                    ) {
+                        BottomBarGlyphCanvas(
+                            glyph = if (playback.isPlaying) BottomBarGlyph.Pause else BottomBarGlyph.Play,
+                            tint = FnColors.Background,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
+                    BottomBarIconButton(
+                        glyph = BottomBarGlyph.Next,
+                        tint = if (playback.canNext && !playback.roamBusy) FnColors.Text else FnColors.Muted.copy(alpha = 0.4f),
+                        description = "下一首",
+                        enabled = playback.canNext && !playback.roamBusy,
+                        onClick = { container.playbackController.next() },
+                    )
+                    if (!roaming) {
+                        BottomBarIconButton(
+                            glyph = BottomBarGlyph.Queue,
+                            tint = FnColors.Text,
+                            description = "播放队列",
+                            onClick = onToggleQueue,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BottomBarProgressStrip(progressState: State<PlaybackProgressState>) {
+    val progress = progressState.value
+    val fraction = playerProgressFraction(progress.positionMs, progress.durationMs)
+    Canvas(Modifier.fillMaxWidth().height(3.dp)) {
+        drawRect(FnColors.Divider)
+        if (fraction > 0f) {
+            drawRect(FnColors.Emerald, size = androidx.compose.ui.geometry.Size(size.width * fraction, size.height))
+        }
+    }
+}
+
+@Composable
+private fun BottomBarSubtitleWithTime(artist: String, progressState: State<PlaybackProgressState>) {
+    val progress = progressState.value
+    val timeText = if (progress.durationMs > 0L) {
+        "${formatDuration(progress.positionMs)} / ${formatDuration(progress.durationMs)}"
+    } else {
+        ""
+    }
+    Text(
+        if (timeText.isNotEmpty()) "$artist  ·  $timeText" else artist,
+        color = FnColors.Muted,
+        fontSize = 12.sp,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+    )
+}
+
+@Composable
+private fun BottomBarArtworkFallback(title: String) {
+    Box(
+        Modifier.size(48.dp).background(FnColors.EmeraldSoft, RoundedCornerShape(8.dp)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            title.trim().take(1).ifBlank { "音" }.uppercase(),
+            color = FnColors.Emerald,
+            fontSize = 18.sp,
+            fontWeight = FontWeight.Bold,
+        )
+    }
+}
+
+private enum class BottomBarGlyph { Previous, Play, Pause, Next, Queue, HeartOutline, HeartFilled }
+
+@Composable
+private fun BottomBarIconButton(
+    glyph: BottomBarGlyph,
+    tint: Color,
+    description: String,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    val shape = CircleShape
+    Button(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = Modifier.size(46.dp).semantics { contentDescription = description },
+        shape = ButtonDefaults.shape(shape, shape, shape, shape, shape),
+        scale = ButtonDefaults.scale(focusedScale = 1.06f),
+        colors = ButtonDefaults.colors(
+            containerColor = Color.Transparent,
+            contentColor = tint,
+            focusedContainerColor = Color.White.copy(alpha = 0.10f),
+            focusedContentColor = tint,
+            pressedContainerColor = Color.White.copy(alpha = 0.16f),
+            pressedContentColor = tint,
+            disabledContainerColor = Color.Transparent,
+            disabledContentColor = FnColors.Muted.copy(alpha = 0.35f),
+        ),
+        contentPadding = PaddingValues(0.dp),
+    ) {
+        BottomBarGlyphCanvas(glyph = glyph, tint = LocalContentColor.current, modifier = Modifier.size(20.dp))
+    }
+}
+
+@Composable
+private fun BottomBarTextButton(
+    label: String,
+    accent: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val shape = RoundedCornerShape(999.dp)
+    Button(
+        onClick = onClick,
+        modifier = Modifier.height(36.dp),
+        shape = ButtonDefaults.shape(shape, shape, shape, shape, shape),
+        scale = ButtonDefaults.scale(focusedScale = 1.04f),
+        colors = ButtonDefaults.colors(
+            containerColor = if (accent) FnColors.EmeraldSoft else Color.White.copy(alpha = 0.08f),
+            contentColor = if (accent) FnColors.Emerald else FnColors.Muted,
+            focusedContainerColor = FnColors.EmeraldSoft,
+            focusedContentColor = FnColors.Emerald,
+            pressedContainerColor = FnColors.EmeraldSoft,
+            pressedContentColor = FnColors.Emerald,
+        ),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+    ) {
+        Text(label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+    }
+}
+
+@Composable
+private fun BottomBarGlyphCanvas(glyph: BottomBarGlyph, tint: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier) {
+        val stroke = 2.dp.toPx()
+        when (glyph) {
+            BottomBarGlyph.Play -> {
+                val p = Path().apply {
+                    moveTo(size.width * 0.28f, size.height * 0.16f)
+                    lineTo(size.width * 0.80f, size.height * 0.50f)
+                    lineTo(size.width * 0.28f, size.height * 0.84f)
+                    close()
+                }
+                drawPath(p, tint)
+            }
+            BottomBarGlyph.Pause -> {
+                drawRoundRect(tint, topLeft = androidx.compose.ui.geometry.Offset(size.width * 0.24f, size.height * 0.18f), size = androidx.compose.ui.geometry.Size(size.width * 0.18f, size.height * 0.64f), cornerRadius = androidx.compose.ui.geometry.CornerRadius(stroke))
+                drawRoundRect(tint, topLeft = androidx.compose.ui.geometry.Offset(size.width * 0.58f, size.height * 0.18f), size = androidx.compose.ui.geometry.Size(size.width * 0.18f, size.height * 0.64f), cornerRadius = androidx.compose.ui.geometry.CornerRadius(stroke))
+            }
+            BottomBarGlyph.Previous, BottomBarGlyph.Next -> {
+                val reverse = glyph == BottomBarGlyph.Previous
+                val near = if (reverse) size.width * 0.72f else size.width * 0.28f
+                val far = if (reverse) size.width * 0.28f else size.width * 0.72f
+                val p = Path().apply {
+                    moveTo(near, size.height * 0.18f)
+                    lineTo(far, size.height * 0.50f)
+                    lineTo(near, size.height * 0.82f)
+                    close()
+                }
+                drawPath(p, tint)
+                val lx = if (reverse) size.width * 0.20f else size.width * 0.80f
+                drawLine(tint, androidx.compose.ui.geometry.Offset(lx, size.height * 0.18f), androidx.compose.ui.geometry.Offset(lx, size.height * 0.82f), stroke, StrokeCap.Round)
+            }
+            BottomBarGlyph.Queue -> {
+                drawLine(tint, androidx.compose.ui.geometry.Offset(size.width * 0.14f, size.height * 0.26f), androidx.compose.ui.geometry.Offset(size.width * 0.86f, size.height * 0.26f), stroke, StrokeCap.Round)
+                drawLine(tint, androidx.compose.ui.geometry.Offset(size.width * 0.14f, size.height * 0.50f), androidx.compose.ui.geometry.Offset(size.width * 0.86f, size.height * 0.50f), stroke, StrokeCap.Round)
+                drawLine(tint, androidx.compose.ui.geometry.Offset(size.width * 0.14f, size.height * 0.74f), androidx.compose.ui.geometry.Offset(size.width * 0.66f, size.height * 0.74f), stroke, StrokeCap.Round)
+            }
+            BottomBarGlyph.HeartOutline, BottomBarGlyph.HeartFilled -> {
+                val heart = Path().apply {
+                    moveTo(size.width * 0.50f, size.height * 0.83f)
+                    cubicTo(size.width * 0.15f, size.height * 0.61f, size.width * 0.08f, size.height * 0.31f, size.width * 0.28f, size.height * 0.21f)
+                    cubicTo(size.width * 0.40f, size.height * 0.15f, size.width * 0.48f, size.height * 0.24f, size.width * 0.50f, size.height * 0.30f)
+                    cubicTo(size.width * 0.52f, size.height * 0.24f, size.width * 0.60f, size.height * 0.15f, size.width * 0.72f, size.height * 0.21f)
+                    cubicTo(size.width * 0.92f, size.height * 0.31f, size.width * 0.85f, size.height * 0.61f, size.width * 0.50f, size.height * 0.83f)
+                    close()
+                }
+                if (glyph == BottomBarGlyph.HeartFilled) {
+                    drawPath(heart, tint)
+                } else {
+                    drawPath(heart, tint, style = Stroke(width = stroke, cap = StrokeCap.Round))
+                }
             }
         }
     }
@@ -578,6 +1184,210 @@ private fun NowPlayingArtworkFallback(title: String) {
     }
 }
 
+/** 公共队列起播封装：供首页「全部歌曲」列表与各类歌曲详情页复用，避免队列窗口构造代码重复。 */
+internal fun playTracksWindowFromPages(
+    container: AuthenticatedAppDependencies,
+    scope: CoroutineScope,
+    tracks: List<Track>,
+    loadedPages: List<Page<Track>>,
+    expectedTotal: Int?,
+    expectedSort: String?,
+    index: Int,
+    queueSource: (String) -> QueueSource,
+    onError: (AppError?) -> Unit,
+    onSuccess: (Track) -> Unit,
+) {
+    val target = tracks.getOrNull(index)?.takeIf(::isTrackPlayable) ?: return
+    val window = exactTrackQueueWindow(loadedPages, index) ?: run {
+        onError(AppError.CollectionChanged)
+        return
+    }
+    val queue = container.musicRepository.prepareQueue(window.items)
+    val queueIds = queue.map { it.track.guid.value }
+    val segmentIds = window.segments.flatMap(QueuePageSegment::mediaIds)
+    val queueIndex = queue.indexOfFirst { it.track.guid == target.guid }
+    if (queueIds != segmentIds || queueIndex < 0 || queue.isEmpty()) {
+        onError(AppError.TranscodeUnavailable)
+        return
+    }
+    val sort = expectedSort ?: run {
+        onError(AppError.CollectionChanged)
+        return
+    }
+    scope.launch {
+        val transition = runCatching {
+            container.playbackController.playQueue(
+                tracks = queue,
+                startIndex = queueIndex,
+                source = queueSource(sort),
+                windowStart = window.segments.first().sourceStartIndex,
+                firstPage = window.segments.first().page,
+                lastPage = window.segments.last().page,
+                knownTotal = expectedTotal,
+                segments = window.segments,
+            )
+        }.getOrElse {
+            onError(AppError.Unknown(it.message))
+            return@launch
+        }
+        if (transition == null) {
+            onError(AppError.TranscodeUnavailable)
+            return@launch
+        }
+        runCatching { transition.awaitCommitted() }
+            .onSuccess {
+                onError(null)
+                onSuccess(target)
+            }
+            .onFailure { onError(AppError.Unknown(it.message)) }
+    }
+}
+
+/** QQ 音乐风格统一歌曲列表行：左侧封面+歌名/歌手+音质角标，右侧时长+独立可点红心收藏按钮。 */
+@Composable
+internal fun QqTrackRow(
+    container: AuthenticatedAppDependencies,
+    index: Int,
+    track: Track,
+    enabled: Boolean,
+    isPlayingCurrent: Boolean,
+    isFavorite: Boolean,
+    favoriteEnabled: Boolean,
+    onPlayClick: () -> Unit,
+    onToggleFavorite: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val shape = RoundedCornerShape(10.dp)
+    Row(
+        modifier = Modifier.fillMaxWidth().height(64.dp).padding(vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Button(
+            enabled = enabled,
+            onClick = onPlayClick,
+            modifier = modifier
+                .weight(1f)
+                .fillMaxHeight()
+                .semantics {
+                    contentDescription = "${index + 1}. ${track.title} ${track.artistName.orEmpty()}" +
+                        if (isPlayingCurrent) "，正在播放" else ""
+                },
+            shape = ButtonDefaults.shape(shape, shape, shape, shape, shape),
+            scale = ButtonDefaults.scale(focusedScale = 1f),
+            colors = ButtonDefaults.colors(
+                containerColor = if (isPlayingCurrent) FnColors.EmeraldSoft else Color.Transparent,
+                contentColor = FnColors.Text,
+                focusedContainerColor = if (isPlayingCurrent) FnColors.EmeraldSoft else FnColors.FocusFill,
+                focusedContentColor = FnColors.Text,
+                pressedContainerColor = FnColors.EmeraldSoft,
+                pressedContentColor = FnColors.Text,
+                disabledContainerColor = Color.Transparent,
+                disabledContentColor = FnColors.Muted.copy(alpha = 0.45f),
+            ),
+            border = ButtonDefaults.border(
+                border = Border(
+                    BorderStroke(1.dp, if (isPlayingCurrent) FnColors.Emerald.copy(alpha = 0.45f) else Color.Transparent),
+                    shape = shape,
+                ),
+                focusedBorder = Border(BorderStroke(1.2.dp, FnColors.Emerald), shape = shape),
+                pressedBorder = Border(BorderStroke(1.2.dp, FnColors.Emerald), shape = shape),
+            ),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+        ) {
+            Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    if (isPlayingCurrent) "▶" else (index + 1).toString().padStart(2, '0'),
+                    color = if (isPlayingCurrent) FnColors.Emerald else FnColors.Muted,
+                    fontSize = 13.sp,
+                    fontWeight = if (isPlayingCurrent) FontWeight.Bold else FontWeight.Medium,
+                    modifier = Modifier.width(34.dp),
+                )
+                val trackCover = track.coverId
+                if (trackCover != null) {
+                    RemoteArtwork(
+                        container = container,
+                        coverId = trackCover,
+                        variant = CoverVariant.Compact,
+                        modifier = Modifier.size(44.dp),
+                        shape = RoundedCornerShape(6.dp),
+                        contentScale = ContentScale.Crop,
+                        placeholderContent = { BottomBarArtworkFallback(track.title) },
+                    )
+                } else {
+                    Box(
+                        Modifier.size(44.dp).background(FnColors.SurfaceElevated, RoundedCornerShape(6.dp)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            track.title.trim().take(1).ifBlank { "音" },
+                            color = FnColors.Emerald,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.Center) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            track.title,
+                            color = if (isPlayingCurrent) FnColors.Emerald else FnColors.Text,
+                            fontSize = 16.sp,
+                            fontWeight = if (isPlayingCurrent) FontWeight.Bold else FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        val formatTag = track.audioFormat?.takeIf(String::isNotBlank)
+                        if (formatTag != null) {
+                            Text(
+                                formatTag,
+                                color = if (isPlayingCurrent) FnColors.Emerald else FnColors.Muted,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier
+                                    .border(
+                                        1.dp,
+                                        if (isPlayingCurrent) FnColors.Emerald.copy(alpha = 0.5f) else FnColors.CardBorder,
+                                        RoundedCornerShape(3.dp),
+                                    )
+                                    .padding(horizontal = 4.dp, vertical = 1.dp),
+                            )
+                        }
+                    }
+                    val sub = buildList {
+                        track.artistName?.takeIf(String::isNotBlank)?.let(::add)
+                        track.albumName?.takeIf(String::isNotBlank)?.let(::add)
+                    }.joinToString(" · ").ifBlank { "未知歌手" }
+                    Text(
+                        sub,
+                        color = FnColors.Muted,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    if (track.isCue) "需兼容" else formatDuration(track.durationMs ?: 0),
+                    color = FnColors.Muted,
+                    fontSize = 13.sp,
+                    textAlign = TextAlign.End,
+                    modifier = Modifier.width(56.dp),
+                )
+            }
+        }
+        Spacer(Modifier.width(6.dp))
+        BottomBarIconButton(
+            glyph = if (isFavorite) BottomBarGlyph.HeartFilled else BottomBarGlyph.HeartOutline,
+            tint = if (isFavorite) Color(0xFFFF4D67) else FnColors.Muted,
+            description = if (isFavorite) "取消收藏 ${track.title}" else "收藏 ${track.title}",
+            enabled = favoriteEnabled,
+            onClick = onToggleFavorite,
+        )
+    }
+}
+
 @Composable
 private fun BrowseHome(
     container: AuthenticatedAppDependencies,
@@ -588,194 +1398,374 @@ private fun BrowseHome(
     onAll: () -> Unit,
     onPlayer: () -> Unit,
 ) {
+    val context = LocalContext.current
     val retainedStore = LocalLibraryRetainedState.current
     val playlistState = retainedStore.list<Playlist>("playlists")
-    val albumState = retainedStore.paged<Album>("grid:albums")
-    val favoritePreviewState = retainedStore.paged<Track>("home:favorites-preview")
-    val favoriteLibraryState by container.musicRepository.favoriteState.collectAsStateWithLifecycle()
-    val playlistSnapshot = playlistState.snapshot
-    val playlists = playlistSnapshot.entries
-    val playlistsLoaded = playlistSnapshot.initialLoadCompleted
-    val albums = albumState.snapshot.entries
-    val favoriteTracks = favoritePreviewState.snapshot.entries
-    val roamArtwork = remember(albums, playlists) {
-        featureArtworkSlots(
-            primary = albums.map { FeatureArtworkItem(it.name, it.coverId) },
-            fallback = playlists.map { FeatureArtworkItem(it.name, it.coverId) },
-        )
-    }
-    val favoriteArtwork = remember(favoriteTracks) {
-        featureArtworkSlots(
-            primary = favoriteTracks.map { FeatureArtworkItem(it.title, it.coverId) },
-        )
-    }
+    val tracksRetained = retainedStore.tracks("all-tracks")
+    val trackSnapshot = tracksRetained.snapshot
+    val tracks = trackSnapshot.tracks
+    val favoriteState by container.musicRepository.favoriteState.collectAsStateWithLifecycle()
+    val playlists = playlistState.snapshot.entries
     var actionError by remember { mutableStateOf<AppError?>(null) }
     var roamActionRunning by remember { mutableStateOf(false) }
-    var focusedKey by rememberSaveable { mutableStateOf<String?>(null) }
-    var initialFocusRequested by remember { mutableStateOf(false) }
-    val contentFocus = remember { FocusRequester() }
-    val nowPlayingFocus = remember { FocusRequester() }
-    val homeTabFocus = remember { FocusRequester() }
-    val myTabFocus = remember { FocusRequester() }
-    val roamFocus = remember { FocusRequester() }
-    val favoritesFocus = remember { FocusRequester() }
-    val playlistRowFocus = remember { FocusRequester() }
-    val rowState = rememberLazyListState()
+    val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
+
+    fun loadTracksPage(target: Int, forceReset: Boolean = false) {
+        if (tracksRetained.loading && !forceReset) return
+        tracksRetained.loading = true
+        retainedStore.scope.launch {
+            if (forceReset) {
+                tracksRetained.snapshot = RetainedTrackCollectionSnapshot()
+            }
+            runCatching { container.musicRepository.allTracks(target) }
+                .onSuccess {
+                    tracksRetained.snapshot = retainTrackCollectionPage(tracksRetained.snapshot, it, target)
+                }
+                .onFailure {
+                    tracksRetained.snapshot = tracksRetained.snapshot.copy(
+                        error = (it as? AppException)?.error ?: AppError.Unknown(it.message),
+                        initialLoadCompleted = tracksRetained.snapshot.initialLoadCompleted || target == 1,
+                    )
+                }
+            tracksRetained.loading = false
+        }
+    }
+
     LaunchedEffect(Unit) {
         retainedStore.loadListOnce(playlistState, container.musicRepository::playlists)
-        retainedStore.loadFirstPageOnce(
-            albumState,
-            { page -> container.musicRepository.albums(page, FULL_CATALOG_PAGE_SIZE) },
-        ) { it.guid.value }
-    }
-    LaunchedEffect(favoriteLibraryState.revision) {
-        retainedStore.loadFirstPageForRevision(
-            state = favoritePreviewState,
-            revision = favoriteLibraryState.revision,
-            loader = container.musicRepository::favoriteTracks,
-            key = { it.guid.value },
-        )
-    }
-    LaunchedEffect(playlistsLoaded, playback.hasMedia, focusedKey) {
-        if (initialFocusRequested) return@LaunchedEffect
-        val availableKeys = buildList {
-            add("roam")
-            add("favorites")
-            if (playlistsLoaded) {
-                addAll(playlists.take(12).map { "playlist:${it.guid.value}" })
-                add("all-playlists")
-            }
-            if (playback.hasMedia) add("now-playing")
-        }
-        focusedKey = focusedKey?.takeIf(availableKeys::contains) ?: availableKeys.firstOrNull()
-        yield()
-        if (focusedKey != null) {
-            runCatching { contentFocus.requestFocus() }
-            initialFocusRequested = true
+        if (!tracksRetained.snapshot.initialLoadCompleted && !tracksRetained.loading) {
+            loadTracksPage(1)
         }
     }
-    Column(Modifier.fillMaxSize().padding(horizontal = 64.dp, vertical = 24.dp)) {
-        LibraryTopBar(
-            playback = playback,
-            selectedHome = true,
-            onHome = {},
-            onMy = onMy,
-            onPlayer = {
-                focusedKey = "now-playing"
-                onPlayer()
-            },
-            modifier = Modifier
-                .then(if (focusedKey == "now-playing") Modifier.focusRequester(contentFocus) else Modifier)
-                .onFocusChanged { if (it.isFocused) focusedKey = "now-playing" },
-            nowPlayingFocus = nowPlayingFocus,
-            homeTabFocus = homeTabFocus,
-            myTabFocus = myTabFocus,
-            contentDownFocus = roamFocus,
-        )
-        Spacer(Modifier.height(12.dp))
-        Text("听点什么", fontSize = 34.sp, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(12.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(18.dp)) {
-            HomeFeatureCard(
-                title = "随机漫游",
-                kind = HomeArtworkKind.Roam,
-                artwork = roamArtwork,
-                modifier = Modifier
-                    .weight(1f)
-                    .focusProperties {
-                        up = if (playback.hasMedia) nowPlayingFocus else homeTabFocus
-                        right = favoritesFocus
-                        down = playlistRowFocus
-                    }
-                    .focusRequester(roamFocus)
-                    .then(if (focusedKey == "roam") Modifier.focusRequester(contentFocus) else Modifier)
-                    .onFocusChanged { if (it.isFocused) focusedKey = "roam" },
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .padding(horizontal = 24.dp, vertical = 12.dp),
+    ) {
+        // 顶部快捷操作条：私人漫游 / 随机播放全部 / 我喜欢的音乐
+        Row(
+            Modifier.fillMaxWidth().height(64.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            QqHomeQuickCard(
+                title = "私人漫游",
+                subtitle = "精选随心听",
+                gradient = Brush.horizontalGradient(listOf(Color(0xFF0E3A26), Color(0xFF175537))),
+                accent = FnColors.Emerald,
+                modifier = Modifier.weight(1f),
                 onClick = {
-                focusedKey = "roam"
-                if (playback.queueKind == QueueKind.Roam) {
-                    onPlayer()
-                    return@HomeFeatureCard
+                    if (playback.queueKind == QueueKind.Roam) {
+                        onPlayer()
+                        return@QqHomeQuickCard
+                    }
+                    if (roamActionRunning || playback.roamBusy) return@QqHomeQuickCard
+                    roamActionRunning = true
+                    scope.launch {
+                        try {
+                            if (container.playbackController.startRoam()) {
+                                actionError = null
+                                onPlayer()
+                            } else {
+                                val err = container.playbackController.state.value.roamError ?: AppError.Unknown()
+                                Toast.makeText(context, appErrorMessage(err), Toast.LENGTH_SHORT).show()
+                                container.playbackController.clearRoamError()
+                            }
+                        } finally {
+                            roamActionRunning = false
+                        }
+                    }
+                },
+            )
+            QqHomeQuickCard(
+                title = "随机放全部",
+                subtitle = trackSnapshot.expectedTotal?.let { "曲库共 $it 首" } ?: "即刻开启随机",
+                gradient = Brush.horizontalGradient(listOf(Color(0xFF172736), Color(0xFF1E374B))),
+                accent = Color(0xFF66B9FF),
+                modifier = Modifier.weight(1f),
+                onClick = {
+                    val playableIndices = tracks.indices.filter { isTrackPlayable(tracks[it]) }
+                    if (playableIndices.isEmpty()) {
+                        Toast.makeText(context, "曲库正在加载中，请稍候", Toast.LENGTH_SHORT).show()
+                        return@QqHomeQuickCard
+                    }
+                    val pick = playableIndices[Random.nextInt(playableIndices.size)]
+                    playTracksWindowFromPages(
+                        container = container,
+                        scope = scope,
+                        tracks = tracks,
+                        loadedPages = trackSnapshot.loadedPages,
+                        expectedTotal = trackSnapshot.expectedTotal,
+                        expectedSort = trackSnapshot.expectedSort,
+                        index = pick,
+                        queueSource = QueueSource::LibraryAllTracks,
+                        onError = { actionError = it },
+                        onSuccess = {
+                            container.playbackController.setPlayMode(PlayMode.Shuffle)
+                        },
+                    )
+                },
+            )
+            QqHomeQuickCard(
+                title = "我喜欢的",
+                subtitle = "红心精选歌单",
+                gradient = Brush.horizontalGradient(listOf(Color(0xFF3A1822), Color(0xFF51212F))),
+                accent = Color(0xFFFF6E87),
+                modifier = Modifier.weight(1f),
+                onClick = onFavorites,
+            )
+        }
+        if (playlists.isNotEmpty()) {
+            Spacer(Modifier.height(8.dp))
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                items(playlists.take(10), key = { it.guid.value }) { playlist ->
+                    val chipShape = RoundedCornerShape(999.dp)
+                    Button(
+                        onClick = { onPlaylist(playlist) },
+                        modifier = Modifier.height(34.dp),
+                        shape = ButtonDefaults.shape(chipShape, chipShape, chipShape, chipShape, chipShape),
+                        colors = ButtonDefaults.colors(
+                            containerColor = FnColors.Surface,
+                            contentColor = FnColors.Text,
+                            focusedContainerColor = FnColors.EmeraldSoft,
+                            focusedContentColor = FnColors.Emerald,
+                        ),
+                        border = ButtonDefaults.border(
+                            border = Border(BorderStroke(1.dp, FnColors.CardBorder), shape = chipShape),
+                            focusedBorder = Border(BorderStroke(1.dp, FnColors.Emerald), shape = chipShape),
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                    ) {
+                        Text("♪ ${playlist.name}", fontSize = 12.sp, maxLines = 1)
+                    }
                 }
-                if (roamActionRunning || playback.roamBusy) return@HomeFeatureCard
-                roamActionRunning = true
-                scope.launch {
-                    try {
-                        if (container.playbackController.startRoam()) {
-                            actionError = null
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        // 直接铺开的歌曲列表头部：标题 + 播放全部 + 刷新
+        Row(
+            Modifier.fillMaxWidth().height(40.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("全部歌曲", color = FnColors.Text, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                val countLabel = trackSnapshot.expectedTotal?.let { "共 $it 首" }
+                    ?: if (tracks.isNotEmpty()) "已加载 ${tracks.size} 首" else ""
+                if (countLabel.isNotEmpty()) {
+                    Text(
+                        countLabel,
+                        color = FnColors.Emerald,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .background(FnColors.EmeraldSoft, RoundedCornerShape(999.dp))
+                            .padding(horizontal = 10.dp, vertical = 3.dp),
+                    )
+                }
+                Text("点击列表直接播放", color = FnColors.Muted, fontSize = 12.sp)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                val pillShape = RoundedCornerShape(999.dp)
+                Button(
+                    enabled = tracks.any(::isTrackPlayable),
+                    onClick = {
+                        val firstIndex = tracks.indexOfFirst(::isTrackPlayable)
+                        if (firstIndex >= 0) {
+                            playTracksWindowFromPages(
+                                container = container,
+                                scope = scope,
+                                tracks = tracks,
+                                loadedPages = trackSnapshot.loadedPages,
+                                expectedTotal = trackSnapshot.expectedTotal,
+                                expectedSort = trackSnapshot.expectedSort,
+                                index = firstIndex,
+                                queueSource = QueueSource::LibraryAllTracks,
+                                onError = { actionError = it },
+                                onSuccess = {},
+                            )
+                        }
+                    },
+                    modifier = Modifier.height(36.dp),
+                    shape = ButtonDefaults.shape(pillShape, pillShape, pillShape, pillShape, pillShape),
+                    colors = ButtonDefaults.colors(
+                        containerColor = FnColors.Emerald,
+                        contentColor = FnColors.Background,
+                        focusedContainerColor = FnColors.EmeraldDeep,
+                        focusedContentColor = FnColors.Background,
+                        disabledContainerColor = FnColors.Surface,
+                        disabledContentColor = FnColors.Muted,
+                    ),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                ) {
+                    Text("▶ 播放全部", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                }
+                Button(
+                    enabled = !tracksRetained.loading,
+                    onClick = { loadTracksPage(1, forceReset = true) },
+                    modifier = Modifier.height(36.dp),
+                    shape = ButtonDefaults.shape(pillShape, pillShape, pillShape, pillShape, pillShape),
+                    colors = ButtonDefaults.colors(
+                        containerColor = FnColors.SurfaceElevated,
+                        contentColor = FnColors.Text,
+                        focusedContainerColor = FnColors.EmeraldSoft,
+                        focusedContentColor = FnColors.Emerald,
+                    ),
+                    border = ButtonDefaults.border(
+                        border = Border(BorderStroke(1.dp, FnColors.CardBorder), shape = pillShape),
+                    ),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                ) {
+                    Text("↻ 刷新", fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                }
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Box(Modifier.fillMaxWidth().height(1.dp).background(FnColors.Divider))
+        (actionError ?: trackSnapshot.error)?.let { err ->
+            InlineError(err)
+        }
+        // 主列表：直接可点播的歌曲 LazyColumn
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            contentPadding = PaddingValues(vertical = 4.dp),
+        ) {
+            if (tracks.isEmpty() && tracksRetained.loading) {
+                item {
+                    Text(
+                        "正在加载歌曲列表…",
+                        color = FnColors.Muted,
+                        fontSize = 15.sp,
+                        modifier = Modifier.padding(vertical = 24.dp),
+                    )
+                }
+            } else if (tracks.isEmpty() && !tracksRetained.loading && trackSnapshot.error == null) {
+                item {
+                    Text(
+                        "曲库暂无歌曲，请点击右上角「↻ 刷新」",
+                        color = FnColors.Muted,
+                        fontSize = 15.sp,
+                        modifier = Modifier.padding(vertical = 24.dp),
+                    )
+                }
+            }
+            itemsIndexed(tracks, key = { _, track -> track.guid.value }) { index, track ->
+                // 滚到末尾附近时自动预加载下一页
+                LaunchedEffect(index, trackSnapshot.hasNext) {
+                    if (trackSnapshot.hasNext && !tracksRetained.loading && index >= tracks.size - 12) {
+                        loadTracksPage(trackSnapshot.page + 1)
+                    }
+                }
+                val isPlayingCurrent = playback.hasMedia && playback.mediaId == track.guid.value
+                val isFav = favoriteState.statuses[track.guid.value] ?: track.isFavorite
+                val favPending = track.guid.value in favoriteState.pending
+                QqTrackRow(
+                    container = container,
+                    index = index,
+                    track = track,
+                    enabled = isTrackPlayable(track),
+                    isPlayingCurrent = isPlayingCurrent,
+                    isFavorite = isFav,
+                    favoriteEnabled = !favPending,
+                    onPlayClick = {
+                        if (isPlayingCurrent) {
                             onPlayer()
                         } else {
-                            actionError = container.playbackController.state.value.roamError ?: AppError.Unknown()
+                            playTracksWindowFromPages(
+                                container = container,
+                                scope = scope,
+                                tracks = tracks,
+                                loadedPages = trackSnapshot.loadedPages,
+                                expectedTotal = trackSnapshot.expectedTotal,
+                                expectedSort = trackSnapshot.expectedSort,
+                                index = index,
+                                queueSource = QueueSource::LibraryAllTracks,
+                                onError = { actionError = it },
+                                onSuccess = {},
+                            )
                         }
-                    } finally {
-                        roamActionRunning = false
+                    },
+                    onToggleFavorite = {
+                        if (!favPending) {
+                            scope.launch {
+                                container.musicRepository.toggleFavorite(track.guid.value, isFav).onFailure {
+                                    Toast.makeText(context, "收藏操作失败", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        }
+                    },
+                )
+            }
+            if (trackSnapshot.hasNext) {
+                item(key = "home-load-more") {
+                    Button(
+                        enabled = !tracksRetained.loading,
+                        onClick = { loadTracksPage(trackSnapshot.page + 1) },
+                        modifier = Modifier.fillMaxWidth().height(48.dp).padding(vertical = 4.dp),
+                        colors = ButtonDefaults.colors(
+                            containerColor = FnColors.Surface,
+                            contentColor = FnColors.Muted,
+                            focusedContainerColor = FnColors.EmeraldSoft,
+                            focusedContentColor = FnColors.Emerald,
+                        ),
+                    ) {
+                        Text(if (tracksRetained.loading) "正在加载更多歌曲…" else "加载更多歌曲", fontSize = 13.sp)
                     }
                 }
-                },
-            )
-            HomeFeatureCard(
-                title = "收藏",
-                kind = HomeArtworkKind.Favorites,
-                artwork = favoriteArtwork,
-                modifier = Modifier
-                    .weight(1f)
-                    .focusProperties {
-                        up = myTabFocus
-                        left = roamFocus
-                        right = FocusRequester.Cancel
-                        down = playlistRowFocus
-                    }
-                    .focusRequester(favoritesFocus)
-                    .then(if (focusedKey == "favorites") Modifier.focusRequester(contentFocus) else Modifier)
-                    .onFocusChanged { if (it.isFocused) focusedKey = "favorites" },
-                onClick = {
-                    focusedKey = "favorites"
-                    onFavorites()
-                },
-            )
+            }
         }
-        Spacer(Modifier.height(14.dp))
-        LazyRow(
-            state = rowState,
-            contentPadding = PaddingValues(4.dp),
-            horizontalArrangement = Arrangement.spacedBy(18.dp),
+    }
+}
+
+@Composable
+private fun QqHomeQuickCard(
+    title: String,
+    subtitle: String,
+    gradient: Brush,
+    accent: Color,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val shape = RoundedCornerShape(12.dp)
+    Button(
+        onClick = onClick,
+        modifier = modifier.height(64.dp),
+        shape = ButtonDefaults.shape(shape, shape, shape, shape, shape),
+        scale = ButtonDefaults.scale(focusedScale = 1.02f),
+        colors = ButtonDefaults.colors(
+            containerColor = Color.Transparent,
+            contentColor = FnColors.Text,
+            focusedContainerColor = Color.Transparent,
+            focusedContentColor = FnColors.Text,
+            pressedContainerColor = Color.Transparent,
+            pressedContentColor = FnColors.Text,
+        ),
+        border = ButtonDefaults.border(
+            border = Border(BorderStroke(1.dp, FnColors.CardBorder), shape = shape),
+            focusedBorder = Border(BorderStroke(1.5.dp, accent), shape = shape),
+            pressedBorder = Border(BorderStroke(1.5.dp, accent), shape = shape),
+        ),
+        contentPadding = PaddingValues(0.dp),
+    ) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .clip(shape)
+                .background(gradient)
+                .padding(horizontal = 16.dp, vertical = 10.dp),
         ) {
-            itemsIndexed(playlists.take(12), key = { _, playlist -> playlist.guid.value }) { index, playlist ->
-                val key = "playlist:${playlist.guid.value}"
-                HomePlaylistLockup(
-                    title = playlist.name,
-                    subtitle = "歌单",
-                    coverId = playlist.coverId,
-                    modifier = Modifier
-                        .focusProperties { up = if (index == 0) roamFocus else favoritesFocus }
-                        .then(if (index == 0) Modifier.focusRequester(playlistRowFocus) else Modifier)
-                        .then(if (focusedKey == key) Modifier.focusRequester(contentFocus) else Modifier)
-                        .onFocusChanged { if (it.isFocused) focusedKey = key },
-                    onClick = {
-                        focusedKey = key
-                        onPlaylist(playlist)
-                    },
-                )
+            Column(Modifier.align(Alignment.CenterStart), verticalArrangement = Arrangement.Center) {
+                Text(title, color = FnColors.Text, fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                Spacer(Modifier.height(2.dp))
+                Text(subtitle, color = accent.copy(alpha = 0.9f), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            item {
-                HomePlaylistLockup(
-                    title = "全部歌单",
-                    subtitle = "浏览全部",
-                    coverId = null,
-                    fallback = HomeArtworkKind.PlaylistGrid,
-                    modifier = Modifier
-                        .focusProperties { up = favoritesFocus }
-                        .then(if (playlists.isEmpty()) Modifier.focusRequester(playlistRowFocus) else Modifier)
-                        .then(if (focusedKey == "all-playlists") Modifier.focusRequester(contentFocus) else Modifier)
-                        .onFocusChanged { if (it.isFocused) focusedKey = "all-playlists" },
-                    onClick = {
-                        focusedKey = "all-playlists"
-                        onAll()
-                    },
-                )
-            }
+            Text("›", color = accent, fontSize = 22.sp, fontWeight = FontWeight.Bold, modifier = Modifier.align(Alignment.CenterEnd))
         }
-        (actionError ?: playlistSnapshot.error)?.let { InlineError(it) }
     }
 }
 
@@ -1124,27 +2114,9 @@ private fun BrowseMy(
     Column(
         Modifier
             .fillMaxSize()
-            .padding(horizontal = 64.dp)
-            .padding(top = 24.dp),
+            .padding(horizontal = 36.dp)
+            .padding(top = 14.dp),
     ) {
-        LibraryTopBar(
-            playback = playback,
-            selectedHome = false,
-            onHome = onHome,
-            onMy = {},
-            onPlayer = {
-                focusedKey = "now-playing"
-                onPlayer()
-            },
-            modifier = Modifier
-                .then(if (focusedKey == "now-playing") Modifier.focusRequester(contentFocus) else Modifier)
-                .onFocusChanged { if (it.isFocused) focusedKey = "now-playing" },
-            nowPlayingFocus = nowPlayingFocus,
-            homeTabFocus = homeTabFocus,
-            myTabFocus = myTabFocus,
-            contentDownFocus = settingsFocus,
-        )
-        Spacer(Modifier.height(12.dp))
         ProfileStrip(
             username = session.user.username,
             serverName = session.server.name,
@@ -1662,9 +2634,9 @@ private fun <T> PagedCatalogPage(
         val columns = 4
         val rows = 3
         val pageSize = FULL_CATALOG_PAGE_SIZE
-        val horizontalPadding = 64.dp
-        val verticalPadding = 44.dp
-        val gridHeight = 95.dp * rows + 14.dp * (rows - 1) + 8.dp
+        val horizontalPadding = 32.dp
+        val verticalPadding = 14.dp
+        val gridHeight = 95.dp * rows + 12.dp * (rows - 1) + 8.dp
         val totalPages = catalogPageCount(snapshot.total, entries.size, pageSize)
         val visibleEntries = catalogPageEntries(entries, currentPage, pageSize)
         val itemFocuses = remember(stateKey, pageSize) { List(pageSize) { FocusRequester() } }
@@ -1761,17 +2733,17 @@ private fun <T> PagedCatalogPage(
                 .padding(horizontal = horizontalPadding, vertical = verticalPadding),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(title, fontSize = 40.sp, fontWeight = FontWeight.Bold)
+                Text(title, fontSize = 26.sp, fontWeight = FontWeight.Bold)
                 snapshot.total?.let { total ->
-                    Spacer(Modifier.width(14.dp))
-                    Text(totalLabel(total), color = FnColors.Muted, fontSize = 12.sp)
+                    Spacer(Modifier.width(12.dp))
+                    Text(totalLabel(total), color = FnColors.Muted, fontSize = 13.sp)
                 }
                 snapshot.error?.let { error ->
-                    Spacer(Modifier.width(18.dp))
+                    Spacer(Modifier.width(16.dp))
                     Text(appErrorMessage(error), color = FnColors.Coral, fontSize = 12.sp)
                 }
             }
-            Spacer(Modifier.height(20.dp))
+            Spacer(Modifier.height(12.dp))
             LazyVerticalGrid(
                 columns = GridCells.Fixed(columns),
                 modifier = Modifier
@@ -2212,54 +3184,18 @@ private fun TrackCollection(
         }
     }
     fun play(index: Int) {
-        val target = tracks.getOrNull(index)?.takeIf(::isTrackPlayable) ?: return
-        val window = exactTrackQueueWindow(loadedPages, index) ?: run {
-            setError(AppError.CollectionChanged)
-            return
-        }
-        val queue = container.musicRepository.prepareQueue(window.items)
-        val queueIds = queue.map { it.track.guid.value }
-        val segmentIds = window.segments.flatMap(QueuePageSegment::mediaIds)
-        val queueIndex = queue.indexOfFirst { it.track.guid == target.guid }
-        if (queueIds != segmentIds || queueIndex < 0) {
-            setError(AppError.TranscodeUnavailable)
-            return
-        }
-        if (queue.isEmpty()) {
-            setError(AppError.TranscodeUnavailable)
-            return
-        }
-        val sort = expectedSort ?: run {
-            setError(AppError.CollectionChanged)
-            return
-        }
-        actionScope.launch {
-            val transition = runCatching {
-                container.playbackController.playQueue(
-                    tracks = queue,
-                    startIndex = queueIndex,
-                    source = queueSource(sort),
-                    windowStart = window.segments.first().sourceStartIndex,
-                    firstPage = window.segments.first().page,
-                    lastPage = window.segments.last().page,
-                    knownTotal = expectedTotal,
-                    segments = window.segments,
-                )
-            }.getOrElse {
-                setError(AppError.Unknown(it.message))
-                return@launch
-            }
-            if (transition == null) {
-                setError(AppError.TranscodeUnavailable)
-                return@launch
-            }
-            runCatching { transition.awaitCommitted() }
-                .onSuccess {
-                    setError(null)
-                    onPlayer(target)
-                }
-                .onFailure { setError(AppError.Unknown(it.message)) }
-        }
+        playTracksWindowFromPages(
+            container = container,
+            scope = actionScope,
+            tracks = tracks,
+            loadedPages = loadedPages,
+            expectedTotal = expectedTotal,
+            expectedSort = expectedSort,
+            index = index,
+            queueSource = queueSource,
+            onError = ::setError,
+            onSuccess = onPlayer,
+        )
     }
     fun runPrimaryAction() {
         when (val action = primaryAction) {
@@ -2385,34 +3321,38 @@ private fun DetailTrackCollection(
     alternateContent: @Composable () -> Unit,
     emptyMessage: String,
 ) {
-    Column(Modifier.fillMaxSize().padding(horizontal = 42.dp, vertical = 24.dp)) {
-        Row(Modifier.fillMaxWidth().height(184.dp), verticalAlignment = Alignment.Top) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val playbackState by container.playbackController.state.collectAsStateWithLifecycle()
+    val favoriteState by container.musicRepository.favoriteState.collectAsStateWithLifecycle()
+    Column(Modifier.fillMaxSize().padding(horizontal = 28.dp, vertical = 14.dp)) {
+        Row(Modifier.fillMaxWidth().height(136.dp), verticalAlignment = Alignment.Top) {
             DetailBackButton(
                 modifier = Modifier
                     .then(if (focusedKey == "detail-back") Modifier.focusRequester(restoredFocus) else Modifier)
                     .onFocusChanged { if (it.isFocused) onFocusKey("detail-back") },
                 onClick = header.onBack,
             )
-            Spacer(Modifier.width(18.dp))
-            val artworkShape = RoundedCornerShape(6.dp)
+            Spacer(Modifier.width(14.dp))
+            val artworkShape = RoundedCornerShape(10.dp)
             CollectionArtwork(
                 container = container,
                 title = title,
                 coverId = coverId,
                 fallback = header.artworkFallback,
-                modifier = Modifier.size(184.dp),
+                modifier = Modifier.size(136.dp),
                 shape = artworkShape,
             )
-            Spacer(Modifier.width(24.dp))
+            Spacer(Modifier.width(20.dp))
             Column(Modifier.weight(1f).fillMaxHeight()) {
                 if (header.kind.isNotBlank() && header.kind != title) {
-                    Text(header.kind, color = FnColors.Muted, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                    Spacer(Modifier.height(7.dp))
+                    Text(header.kind, color = FnColors.Emerald, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.height(4.dp))
                 }
                 Text(
                     title,
-                    fontSize = 31.sp,
-                    lineHeight = 35.sp,
+                    fontSize = 26.sp,
+                    lineHeight = 30.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
@@ -2423,8 +3363,8 @@ private fun DetailTrackCollection(
                     header.extraMetadata?.takeIf(String::isNotBlank)?.let(::add)
                 }.joinToString("  ·  ")
                 if (metadata.isNotBlank()) {
-                    Spacer(Modifier.height(8.dp))
-                    Text(metadata, color = FnColors.Muted, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Spacer(Modifier.height(6.dp))
+                    Text(metadata, color = FnColors.Muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 Spacer(Modifier.weight(1f))
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -2443,14 +3383,14 @@ private fun DetailTrackCollection(
                             onClick = tab.onSelect,
                         )
                     }
-                    val primaryShape = RoundedCornerShape(6.dp)
+                    val primaryShape = RoundedCornerShape(999.dp)
                     Button(
                         enabled = primaryActionEnabled,
                         onClick = onPrimaryAction,
                         modifier = Modifier
                             .then(if (focusedKey == "primary-action") Modifier.focusRequester(restoredFocus) else Modifier)
                             .onFocusChanged { if (it.isFocused) onFocusKey("primary-action") }
-                            .height(44.dp),
+                            .height(40.dp),
                         shape = ButtonDefaults.shape(
                             primaryShape,
                             primaryShape,
@@ -2460,37 +3400,37 @@ private fun DetailTrackCollection(
                         ),
                         scale = ButtonDefaults.scale(focusedScale = 1.035f),
                         colors = ButtonDefaults.colors(
-                            containerColor = FnColors.Surface,
-                            contentColor = FnColors.Text,
-                            focusedContainerColor = FnColors.FocusFill,
-                            focusedContentColor = FnColors.Text,
-                            pressedContainerColor = FnColors.FocusFill,
-                            pressedContentColor = FnColors.Text,
+                            containerColor = FnColors.Emerald,
+                            contentColor = FnColors.Background,
+                            focusedContainerColor = FnColors.EmeraldDeep,
+                            focusedContentColor = FnColors.Background,
+                            pressedContainerColor = FnColors.EmeraldDeep,
+                            pressedContentColor = FnColors.Background,
                         ),
                         border = ButtonDefaults.border(
-                            border = Border(BorderStroke(1.dp, FnColors.Coral.copy(alpha = 0.76f)), shape = primaryShape),
-                            focusedBorder = Border(BorderStroke(1.5.dp, FnColors.Coral), shape = primaryShape),
-                            pressedBorder = Border(BorderStroke(1.5.dp, FnColors.Coral), shape = primaryShape),
+                            border = Border(BorderStroke(0.dp, Color.Transparent), shape = primaryShape),
+                            focusedBorder = Border(BorderStroke(1.5.dp, FnColors.Text), shape = primaryShape),
+                            pressedBorder = Border(BorderStroke(1.5.dp, FnColors.Text), shape = primaryShape),
                         ),
-                        contentPadding = PaddingValues(horizontal = 19.dp, vertical = 0.dp),
+                        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 0.dp),
                     ) {
-                        Text("▶  $primaryActionLabel", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                        Text("▶  $primaryActionLabel", fontSize = 14.sp, fontWeight = FontWeight.Bold)
                     }
                 }
             }
         }
-        Spacer(Modifier.height(18.dp))
-        Box(Modifier.fillMaxWidth().height(1.dp).background(Color.White.copy(alpha = 0.12f)))
+        Spacer(Modifier.height(10.dp))
+        Box(Modifier.fillMaxWidth().height(1.dp).background(FnColors.Divider))
         if (showTrackList) {
             DetailTrackColumnHeader()
-            Box(Modifier.fillMaxWidth().height(1.dp).background(Color.White.copy(alpha = 0.09f)))
+            Box(Modifier.fillMaxWidth().height(1.dp).background(FnColors.Divider))
             LazyColumn(Modifier.weight(1f), state = listState) {
                 if (error != null) {
                     item { InlineError(error) }
                 }
                 if (tracks.isEmpty() && loading) {
                     item {
-                        Text("正在加载歌曲", color = FnColors.Muted, fontSize = 16.sp, modifier = Modifier.padding(vertical = 20.dp))
+                        Text("正在加载歌曲", color = FnColors.Muted, fontSize = 15.sp, modifier = Modifier.padding(vertical = 20.dp))
                     }
                 }
                 if (tracks.isEmpty() && !loading && error == null) {
@@ -2498,20 +3438,36 @@ private fun DetailTrackCollection(
                         Text(
                             emptyMessage,
                             color = FnColors.Muted,
-                            fontSize = 17.sp,
+                            fontSize = 16.sp,
                             modifier = Modifier.padding(vertical = 24.dp),
                         )
                     }
                 }
                 itemsIndexed(tracks, key = { _, track -> track.guid.value }) { index, track ->
-                    DetailTrackRow(
+                    val isPlayingCurrent = playbackState.hasMedia && playbackState.mediaId == track.guid.value
+                    val isFav = favoriteState.statuses[track.guid.value] ?: track.isFavorite
+                    val favPending = track.guid.value in favoriteState.pending
+                    QqTrackRow(
+                        container = container,
                         index = index,
                         track = track,
                         enabled = isTrackPlayable(track),
+                        isPlayingCurrent = isPlayingCurrent,
+                        isFavorite = isFav,
+                        favoriteEnabled = !favPending,
                         modifier = Modifier
                             .then(if (focusedKey == track.guid.value) Modifier.focusRequester(restoredFocus) else Modifier)
                             .onFocusChanged { if (it.isFocused) onTrackFocused(index, track.guid.value) },
-                        onClick = { onTrack(index) },
+                        onPlayClick = { onTrack(index) },
+                        onToggleFavorite = {
+                            if (!favPending) {
+                                scope.launch {
+                                    container.musicRepository.toggleFavorite(track.guid.value, isFav).onFailure {
+                                        Toast.makeText(context, "收藏操作失败", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            }
+                        },
                     )
                 }
                 if (hasNext) {
@@ -2519,7 +3475,7 @@ private fun DetailTrackCollection(
                         Button(
                             enabled = !loading,
                             onClick = onLoadMore,
-                            modifier = Modifier.fillMaxWidth().height(52.dp).padding(top = 5.dp),
+                            modifier = Modifier.fillMaxWidth().height(50.dp).padding(top = 5.dp),
                         ) {
                             Text(if (loading) "正在加载" else "加载更多")
                         }
@@ -2611,15 +3567,15 @@ private fun DetailBackButton(modifier: Modifier = Modifier, onClick: () -> Unit)
 
 @Composable
 private fun DetailTabButton(label: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
-    val shape = RoundedCornerShape(5.dp)
+    val shape = RoundedCornerShape(999.dp)
     Button(
         onClick = onClick,
         modifier = modifier.height(40.dp).semantics { this.selected = selected },
         shape = ButtonDefaults.shape(shape, shape, shape, shape, shape),
         scale = ButtonDefaults.scale(focusedScale = 1.04f),
         colors = ButtonDefaults.colors(
-            containerColor = if (selected) FnColors.Coral.copy(alpha = 0.2f) else Color.Transparent,
-            contentColor = if (selected) FnColors.Coral else FnColors.Muted,
+            containerColor = if (selected) FnColors.EmeraldSoft else Color.Transparent,
+            contentColor = if (selected) FnColors.Emerald else FnColors.Muted,
             focusedContainerColor = FnColors.FocusFill,
             focusedContentColor = FnColors.Text,
             pressedContainerColor = FnColors.FocusFill,
@@ -2627,20 +3583,20 @@ private fun DetailTabButton(label: String, selected: Boolean, modifier: Modifier
         ),
         contentPadding = PaddingValues(horizontal = 17.dp, vertical = 0.dp),
     ) {
-        Text(label, fontSize = 15.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium)
+        Text(label, fontSize = 14.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium)
     }
 }
 
 @Composable
 private fun DetailTrackColumnHeader() {
     Row(
-        Modifier.fillMaxWidth().height(34.dp).padding(horizontal = 15.dp),
+        Modifier.fillMaxWidth().height(32.dp).padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text("#", color = FnColors.Muted, fontSize = 12.sp, modifier = Modifier.width(54.dp))
-        Text("歌曲", color = FnColors.Muted, fontSize = 12.sp, modifier = Modifier.weight(1f))
-        Text("歌手", color = FnColors.Muted, fontSize = 12.sp, modifier = Modifier.width(220.dp))
-        Text("时长", color = FnColors.Muted, fontSize = 12.sp, textAlign = TextAlign.End, modifier = Modifier.width(70.dp))
+        Text("#", color = FnColors.Muted, fontSize = 12.sp, modifier = Modifier.width(34.dp))
+        Text("歌曲 / 歌手", color = FnColors.Muted, fontSize = 12.sp, modifier = Modifier.weight(1f))
+        Text("时长", color = FnColors.Muted, fontSize = 12.sp, textAlign = TextAlign.End, modifier = Modifier.width(56.dp))
+        Spacer(Modifier.width(52.dp))
     }
 }
 
@@ -2777,7 +3733,7 @@ internal fun exactTrackQueueWindow(
     return ExactTrackQueueWindow(items = bounded.items, segments = segments)
 }
 
-private fun isTrackPlayable(track: Track): Boolean =
+internal fun isTrackPlayable(track: Track): Boolean =
     !track.isCue && (track.accessStatus == null || track.accessStatus == 0)
 
 @Composable
@@ -3124,7 +4080,7 @@ private fun HomeFeatureArtwork(kind: HomeArtworkKind, modifier: Modifier) {
 }
 
 @Composable
-private fun ArtistLockup(
+internal fun ArtistLockup(
     title: String,
     subtitle: String,
     coverId: String?,
@@ -3190,7 +4146,7 @@ private fun ArtistAvatarPlaceholder(
 }
 
 @Composable
-private fun AlbumLockup(
+internal fun AlbumLockup(
     title: String,
     subtitle: String,
     coverId: String?,
@@ -3469,11 +4425,14 @@ private fun InlineError(error: AppError) {
 }
 
 internal fun appErrorMessage(error: AppError): String = when (error) {
-    AppError.NetworkUnavailable -> "NAS 暂时不可用"
+    AppError.NetworkUnavailable -> "NAS 暂时不可用，请检查网络"
     AppError.Empty -> "暂无内容"
     AppError.UnavailableTrack -> "歌曲不可访问"
     AppError.TranscodeUnavailable -> "兼容播放参数尚未确认"
-    AppError.CollectionChanged -> "列表已更新，请返回后重新载入"
+    AppError.CollectionChanged -> "列表已更新，请重新载入"
+    AppError.Unauthenticated -> "登录已失效，请重新登录"
+    AppError.NotFound -> "接口或资源不存在"
+    is AppError.Unknown -> error.diagnosticCode?.takeIf(String::isNotBlank)?.let { "加载失败 ($it)" } ?: "加载失败，请重试"
     else -> "加载失败，请重试"
 }
 

@@ -4,6 +4,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import com.fnmusic.tv.core.model.AppError
+import com.fnmusic.tv.core.model.playback.DEFAULT_PLAY_MODE
 import com.fnmusic.tv.core.model.playback.NowPlayingIdentity
 import com.fnmusic.tv.core.model.playback.PlayMode
 import com.fnmusic.tv.core.model.playback.PlaybackQueueItem
@@ -27,7 +28,7 @@ data class PlaybackUiState(
     val loadedPlayableCount: Int = 0,
     val queueKind: QueueKind = QueueKind.Normal,
     val queueItems: List<PlaybackQueueItem> = emptyList(),
-    val playMode: PlayMode = PlayMode.ListRepeat,
+    val playMode: PlayMode = DEFAULT_PLAY_MODE,
     val canPrevious: Boolean = false,
     val canNext: Boolean = false,
     val presentationRevision: Long = 0,
@@ -36,6 +37,7 @@ data class PlaybackUiState(
     val roamError: AppError? = null,
     val canRetryRoam: Boolean = false,
     val error: PlaybackFailure? = null,
+    val errorAutoAdvanceSeconds: Int? = null,
     val queueError: String? = null,
     val canRetryQueue: Boolean = false,
 )

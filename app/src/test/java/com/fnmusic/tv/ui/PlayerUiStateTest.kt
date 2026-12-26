@@ -551,6 +551,21 @@ class PlayerUiStateTest {
         assertEquals(PlayerStatusRetry.Presentation, presentation?.retry)
         assertEquals(PlayerStatusRetry.Queue, queue?.retry)
         assertEquals(PlayerStatusRetry.Roam, roam?.retry)
+
+        val autoAdvance = playerStatus(
+            roamError = null,
+            canRetryRoam = false,
+            queueError = null,
+            canRetryQueue = false,
+            presentationError = null,
+            canRetryPresentation = false,
+            playbackError = "ERROR_CODE_IO_NETWORK_CONNECTION_FAILED",
+            errorAutoAdvanceSeconds = 4,
+        )
+        assertEquals(
+            "播放失败：ERROR_CODE_IO_NETWORK_CONNECTION_FAILED（4 秒后自动切歌）",
+            autoAdvance?.message,
+        )
     }
 
     @Test fun `raw page queue segments retain exact positions with two unplayable rows per page`() {

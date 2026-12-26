@@ -93,7 +93,8 @@ internal class ArtworkBitmapCache(
     }
 
     private companion object {
-        const val DEFAULT_MAX_BYTES = 40 * 1024 * 1024
+        // 适配 2GB 内存触屏音箱：解码封面 LRU 上限收敛至 16MB，配合 JPEG RGB_565 解码可容纳同等数量封面且减半内存占用
+        const val DEFAULT_MAX_BYTES = 16 * 1024 * 1024
         const val DEFAULT_MAX_CONCURRENT_LOADS = 3
     }
 }
@@ -110,10 +111,18 @@ internal fun decodeArtwork(bytes: ByteArray, targetLongEdge: Int): Bitmap? {
         bounds.outHeight / sample > targetLongEdge ||
         (bounds.outWidth.toLong() / sample) * (bounds.outHeight.toLong() / sample) > 16_000_000L
     ) sample *= 2
+    val preferredConfig = if (bounds.outMimeType.equals("image/jpeg", ignoreCase = true)) {
+        Bitmap.Config.RGB_565
+    } else {
+        Bitmap.Config.ARGB_8888
+    }
     return BitmapFactory.decodeByteArray(
         bytes,
         0,
         bytes.size,
-        BitmapFactory.Options().apply { inSampleSize = sample },
+        BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = preferredConfig
+        },
     )
 }

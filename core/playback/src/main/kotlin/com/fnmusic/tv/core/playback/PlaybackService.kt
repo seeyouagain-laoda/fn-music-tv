@@ -5,12 +5,14 @@ import android.util.Log
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSourceBitmapLoader
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.ShuffleOrder.DefaultShuffleOrder
+import androidx.media3.session.CacheBitmapLoader
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import androidx.media3.session.SessionCommand
@@ -107,12 +109,22 @@ class PlaybackService : MediaSessionService() {
         val exoPlayer = ExoPlayer.Builder(this, createPlaybackRenderersFactory(this))
             .setMediaSourceFactory(DefaultMediaSourceFactory(httpFactory))
             .setLoadControl(createPlaybackLoadControl())
+            .setWakeMode(C.WAKE_MODE_NETWORK)
             .build().apply {
-            setAudioAttributes(audioAttributes, true)
+            // 禁用 AudioFocus 自动失焦暂停：小米 X08E 的 micolauncher (FakeClient) 会在 SCREEN_OFF 时
+            // 强制请求音频焦点，若开启 handleAudioFocus 会导致自动/手动息屏瞬间被误暂停
+            setAudioAttributes(audioAttributes, false)
             setHandleAudioBecomingNoisy(true)
         }
         player = exoPlayer
+        // 复用带鉴权和访问码请求头的 httpFactory，避免 MediaSession 默认加载封面时被访问码网页拦截
+        val bitmapLoader = CacheBitmapLoader(
+            DataSourceBitmapLoader.Builder(this)
+                .setDataSourceFactory(httpFactory)
+                .build(),
+        )
         mediaSession = MediaSession.Builder(this, RoutingPlayer(exoPlayer))
+            .setBitmapLoader(bitmapLoader)
             .setCallback(object : MediaSession.Callback {
                 override fun onConnect(session: MediaSession, controller: MediaSession.ControllerInfo): MediaSession.ConnectionResult {
                     val available = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS.buildUpon()

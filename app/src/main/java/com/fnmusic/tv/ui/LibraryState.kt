@@ -15,6 +15,7 @@ import kotlinx.coroutines.launch
 
 internal sealed interface LibraryRoute {
     data object Home : LibraryRoute
+    data object Search : LibraryRoute
     data object My : LibraryRoute
     data object AllPlaylists : LibraryRoute
     data class PlaylistDetail(val playlist: Playlist) : LibraryRoute
@@ -288,6 +289,7 @@ internal class LibraryRouteStateLifecycle {
 
 internal fun LibraryRoute.storageKey(): String = when (this) {
     LibraryRoute.Home -> "home"
+    LibraryRoute.Search -> "search"
     LibraryRoute.My -> "my"
     LibraryRoute.AllPlaylists -> "playlists"
     is LibraryRoute.PlaylistDetail -> "playlist:${playlist.guid.value}"

@@ -293,6 +293,48 @@ class MusicRepository internal constructor(
         return result
     }
 
+    suspend fun searchTracks(keyword: String, page: Int = 1, size: Int = PAGE_SIZE): Page<Track> {
+        val normalized = keyword.trim()
+        if (normalized.isEmpty()) return Page(emptyList(), page = 1, pageSize = size, total = 0, sort = SEARCH_SORT)
+        val namespace = session.cacheNamespace()
+        val response = session.authenticated { it.searchTracks(normalized, page, size) }
+        val result = Page(
+            items = response.list.map(TrackDto::toDomain),
+            page = page,
+            pageSize = size,
+            total = response.total,
+            sort = response.sort.ifBlank { SEARCH_SORT },
+        )
+        observeFavoriteTracks(result, namespace)
+        return result
+    }
+
+    suspend fun searchArtists(keyword: String, page: Int = 1, size: Int = SEARCH_COLLECTION_SIZE): Page<Artist> {
+        val normalized = keyword.trim()
+        if (normalized.isEmpty()) return Page(emptyList(), page = 1, pageSize = size, total = 0, sort = SEARCH_SORT)
+        val response = session.authenticated { it.searchArtists(normalized, page, size) }
+        return Page(
+            items = response.list.map(ArtistDto::toDomain),
+            page = page,
+            pageSize = size,
+            total = response.total,
+            sort = SEARCH_SORT,
+        )
+    }
+
+    suspend fun searchAlbums(keyword: String, page: Int = 1, size: Int = SEARCH_COLLECTION_SIZE): Page<Album> {
+        val normalized = keyword.trim()
+        if (normalized.isEmpty()) return Page(emptyList(), page = 1, pageSize = size, total = 0, sort = SEARCH_SORT)
+        val response = session.authenticated { it.searchAlbums(normalized, page, size) }
+        return Page(
+            items = response.list.map(AlbumDto::toDomain),
+            page = page,
+            pageSize = size,
+            total = response.total,
+            sort = SEARCH_SORT,
+        )
+    }
+
     suspend fun toggleFavorite(trackGuid: String, fallbackFavorite: Boolean): Result<Boolean> =
         favoriteMutationMutex.withLock {
             val namespace = session.cacheNamespace()
@@ -325,6 +367,7 @@ class MusicRepository internal constructor(
         is QueueSource.Album -> albumTracks(source.guid, page)
         is QueueSource.LibraryAllTracks -> allTracks(page)
         is QueueSource.Favorites -> favoriteTracks(page)
+        is QueueSource.Search -> searchTracks(source.keyword, page)
     }
 
     suspend fun sharedLibraries(): List<SharedLibrary> = cachedIndex<List<SharedLibraryDto>, List<SharedLibrary>>(
@@ -626,10 +669,13 @@ class MusicRepository internal constructor(
 
     private companion object {
         const val METADATA_CAPACITY_BYTES = 8 * 1024 * 1024
-        const val ARTWORK_MEMORY_CAPACITY_BYTES = 24 * 1024 * 1024
+        // 适配 2GB 内存触屏音箱：磁盘缓存已承载原图，压缩字节内存池收敛至 8MB
+        const val ARTWORK_MEMORY_CAPACITY_BYTES = 8 * 1024 * 1024
         const val PAGE_SIZE = 50
         const val FAVORITE_PAGE_SIZE = 50
         const val FAVORITE_SORT = "favoriteAt,desc"
+        const val SEARCH_COLLECTION_SIZE = 24
+        const val SEARCH_SORT = "createdAt,desc"
 
         fun defaultOnlineLyricsMatcher(): suspend (LyricsMatchRequest) -> LyricsMatchResult {
             val client = okhttp3.OkHttpClient.Builder()
@@ -663,12 +709,15 @@ internal suspend fun resolveLyricsWithFallback(
     online: suspend () -> CurrentLyrics?,
     firstParty: suspend () -> CurrentResourceResult<CurrentLyrics>,
 ): CurrentResourceResult<CurrentLyrics> {
-    if (!onlineMatchingEnabled) return firstParty()
+    // 优先使用 NAS 本地曲库已配好的 .lrc 歌词，毫秒级命中且避免外网错配
+    val local = firstParty()
+    if (local is CurrentResourceResult.Ready) return local
+    if (!onlineMatchingEnabled) return local
     return try {
-        online()?.let { CurrentResourceResult.Ready(it) } ?: firstParty()
+        online()?.let { CurrentResourceResult.Ready(it) } ?: local
     } catch (cause: CancellationException) {
         throw cause
     } catch (_: Exception) {
-        firstParty()
+        local
     }
 }

@@ -134,6 +134,7 @@ internal fun playerStatus(
     presentationError: AppError?,
     canRetryPresentation: Boolean,
     playbackError: String?,
+    errorAutoAdvanceSeconds: Int? = null,
 ): PlayerStatus? = when {
     roamError != null -> PlayerStatus(
         message = appErrorMessage(roamError),
@@ -147,6 +148,13 @@ internal fun playerStatus(
         message = "当前歌曲资源：${appErrorMessage(presentationError)}",
         retry = PlayerStatusRetry.Presentation.takeIf { canRetryPresentation },
     )
-    playbackError != null -> PlayerStatus(message = "播放失败：$playbackError", retry = null)
+    playbackError != null -> PlayerStatus(
+        message = if (errorAutoAdvanceSeconds != null) {
+            "播放失败：$playbackError（${errorAutoAdvanceSeconds} 秒后自动切歌）"
+        } else {
+            "播放失败：$playbackError"
+        },
+        retry = null,
+    )
     else -> null
 }

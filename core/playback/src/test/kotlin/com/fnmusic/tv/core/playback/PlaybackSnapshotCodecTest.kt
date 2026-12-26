@@ -64,6 +64,42 @@ class PlaybackSnapshotCodecTest {
     }
 
     @Test
+    fun `search queue source survives snapshot round trip`() {
+        val snapshot = PlaybackSnapshot(
+            generation = 2,
+            revision = 3,
+            items = listOf(mediaItem("search-a")),
+            index = 0,
+            positionMs = 0,
+            source = QueueSource.Search("卦者灵风", "createdAt,desc"),
+            window = SlidingQueueState.fromSegments(
+                listOf(
+                    QueuePageSegment(
+                        page = 1,
+                        rawRowCount = 1,
+                        playableItems = listOf(QueuePageItem("search-a", 0)),
+                        sort = "createdAt,desc",
+                        knownTotal = 1,
+                    ),
+                ),
+                currentIndex = 0,
+            ),
+            kind = QueueKind.Normal,
+            mode = PlayMode.ListRepeat,
+            shuffleOrder = emptyList(),
+            roamWindow = null,
+            currentRoamId = null,
+            frozen = null,
+            playIntent = PlaybackPlayIntent.Pause,
+        )
+
+        val decoded = requireNotNull(PlaybackSnapshotCodec.decode(PlaybackSnapshotCodec.encode(snapshot)))
+
+        assertEquals(QueueSource.Search("卦者灵风", "createdAt,desc"), decoded.source)
+        assertEquals(listOf("search-a"), decoded.window?.guids)
+    }
+
+    @Test
     fun `v2 round trip preserves exact segments roam window frozen queue and play intent`() {
         val source = QueueSource.Playlist("playlist-1", "title")
         val segments = listOf(

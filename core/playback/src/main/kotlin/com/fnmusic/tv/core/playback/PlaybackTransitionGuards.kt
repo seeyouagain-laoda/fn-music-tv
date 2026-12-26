@@ -24,7 +24,6 @@ internal fun hasConfiguredQueue(restored: Boolean, mediaItemCount: Int): Boolean
 
 internal data class PendingShuffleActivation(
     val generation: Long,
-    val baseRevision: Long,
     val activationRevision: Long,
     val canonicalIds: List<String>,
     val orderIds: List<String>,
@@ -41,11 +40,9 @@ internal data class ShuffleAcknowledgement(
 internal fun PendingShuffleActivation.accepts(
     acknowledgement: ShuffleAcknowledgement,
     currentGeneration: Long,
-    currentRevision: Long,
     currentCanonicalIds: List<String>,
 ): Boolean =
     generation == currentGeneration &&
-        baseRevision == currentRevision &&
         activationRevision == acknowledgement.revision &&
         canonicalIds == currentCanonicalIds &&
         orderIds == acknowledgement.orderIds &&

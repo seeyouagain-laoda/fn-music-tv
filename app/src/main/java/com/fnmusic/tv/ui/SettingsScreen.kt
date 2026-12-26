@@ -35,6 +35,7 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -50,7 +51,9 @@ import androidx.tv.material3.Text
 import com.fnmusic.tv.AuthenticatedAppDependencies
 import com.fnmusic.tv.BuildConfig
 import com.fnmusic.tv.R
+import com.fnmusic.tv.ScreenTimeoutController
 import com.fnmusic.tv.core.model.PlayerStyle
+import com.fnmusic.tv.core.model.preferences.AutoScreenOffTimeout
 import com.fnmusic.tv.core.model.preferences.CacheBudget
 import com.fnmusic.tv.core.model.preferences.CacheUsage
 import com.fnmusic.tv.update.UpdateCheckSource
@@ -58,19 +61,25 @@ import com.fnmusic.tv.update.UpdateUiState
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.yield
 
-private val SettingsPanel = Color(0xFF151A19)
-private val SettingsControl = Color(0xFF292D31)
-private val SettingsDividerColor = Color(0xFF2A302F)
-private val SettingsBorderColor = Color(0xFF303735)
+private val SettingsPanel = FnColors.Surface
+private val SettingsControl = FnColors.SurfaceElevated
+private val SettingsDividerColor = FnColors.Divider
+private val SettingsBorderColor = FnColors.CardBorder
 
 @Composable
-internal fun SettingsScreen(container: AuthenticatedAppDependencies) {
+internal fun SettingsScreen(
+    container: AuthenticatedAppDependencies,
+    onBack: () -> Unit = {},
+) {
     val preferences by container.appPreferences.state.collectAsStateWithLifecycle()
     val updateState by container.updateController.state.collectAsStateWithLifecycle()
+    val context = LocalContext.current
     val scope = LocalLibraryRetainedState.current.scope
     val coverStyleFocus = remember { FocusRequester() }
     val posterStyleFocus = remember { FocusRequester() }
     val onlineLyricsFocus = remember { FocusRequester() }
+    val autoPlayFocus = remember { FocusRequester() }
+    val screenOffFocuses = remember { List(AutoScreenOffTimeout.entries.size) { FocusRequester() } }
     val cacheFocuses = remember { List(CacheBudget.entries.size) { FocusRequester() } }
     val clearCacheFocus = remember { FocusRequester() }
     val updateFocus = remember { FocusRequester() }
@@ -109,10 +118,21 @@ internal fun SettingsScreen(container: AuthenticatedAppDependencies) {
             Modifier
                 .fillMaxSize()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 40.dp, vertical = 28.dp),
+                .padding(horizontal = 36.dp, vertical = 20.dp),
         ) {
-            Text("设置", fontSize = 30.sp, lineHeight = 36.sp, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.height(8.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                SettingsActionButton(
+                    label = "返回",
+                    leading = "‹",
+                    onClick = onBack,
+                    modifier = Modifier.width(96.dp).height(40.dp),
+                )
+                Text("设置", fontSize = 26.sp, lineHeight = 32.sp, fontWeight = FontWeight.Bold, color = FnColors.Text)
+            }
+            Spacer(Modifier.height(14.dp))
             Text("播放与歌词", fontSize = 16.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(10.dp))
 
@@ -152,7 +172,7 @@ internal fun SettingsScreen(container: AuthenticatedAppDependencies) {
                     )
                 }
                 SettingsDivider()
-                SettingsRow(label = "歌词", height = 65.dp) {
+                SettingsRow(label = "歌词与启动", height = 65.dp) {
                     SettingsCheckbox(
                         label = "在线歌词匹配",
                         selected = preferences.onlineLyricsMatchingEnabled,
@@ -164,12 +184,51 @@ internal fun SettingsScreen(container: AuthenticatedAppDependencies) {
                         modifier = Modifier
                             .focusProperties {
                                 up = coverStyleFocus
-                                down = cacheFocuses.first()
+                                down = screenOffFocuses.first()
                                 left = FocusRequester.Cancel
-                                right = FocusRequester.Cancel
+                                right = autoPlayFocus
                             }
                             .focusRequester(onlineLyricsFocus),
                     )
+                    SettingsCheckbox(
+                        label = "启动自动续播",
+                        selected = preferences.autoPlayOnLaunch,
+                        onClick = {
+                            container.appPreferences.setAutoPlayOnLaunch(!preferences.autoPlayOnLaunch)
+                        },
+                        modifier = Modifier
+                            .focusProperties {
+                                up = posterStyleFocus
+                                down = screenOffFocuses.first()
+                                left = onlineLyricsFocus
+                                right = FocusRequester.Cancel
+                            }
+                            .focusRequester(autoPlayFocus),
+                    )
+                }
+                SettingsDivider()
+                SettingsRow(label = "无操作自动息屏", height = 65.dp) {
+                    AutoScreenOffTimeout.entries.forEachIndexed { index, timeout ->
+                        SettingsChoiceButton(
+                            label = timeout.label,
+                            selected = preferences.autoScreenOffTimeout == timeout,
+                            onClick = {
+                                container.appPreferences.setAutoScreenOffTimeout(timeout)
+                                ScreenTimeoutController.syncSystemTimeout(context, timeout)
+                            },
+                            modifier = Modifier
+                                .width(92.dp)
+                                .focusProperties {
+                                    up = onlineLyricsFocus
+                                    down = cacheFocuses.first()
+                                    left = screenOffFocuses.getOrNull(index - 1)
+                                        ?: FocusRequester.Cancel
+                                    right = screenOffFocuses.getOrNull(index + 1)
+                                        ?: FocusRequester.Cancel
+                                }
+                                .focusRequester(screenOffFocuses[index]),
+                        )
+                    }
                 }
                 SettingsDivider()
                 Row(
@@ -198,7 +257,7 @@ internal fun SettingsScreen(container: AuthenticatedAppDependencies) {
                                     modifier = Modifier
                                         .width(104.dp)
                                         .focusProperties {
-                                            up = onlineLyricsFocus
+                                            up = screenOffFocuses.first()
                                             down = if (container.updateController.enabled) {
                                                 updateFocus
                                             } else {
@@ -232,7 +291,7 @@ internal fun SettingsScreen(container: AuthenticatedAppDependencies) {
                         modifier = Modifier
                             .width(166.dp)
                             .focusProperties {
-                                up = onlineLyricsFocus
+                                up = screenOffFocuses.first()
                                 down = if (container.updateController.enabled) {
                                     updateFocus
                                 } else {
@@ -374,29 +433,29 @@ private fun SettingsChoiceButton(
     val shape = RoundedCornerShape(18.dp)
     Button(
         onClick = onClick,
-        modifier = modifier.height(34.dp),
+        modifier = modifier.height(38.dp),
         shape = ButtonDefaults.shape(shape, shape, shape, shape, shape),
         scale = ButtonDefaults.scale(focusedScale = 1.025f),
         colors = ButtonDefaults.colors(
-            containerColor = if (selected) Color(0xFF4B3936) else SettingsControl,
-            contentColor = FnColors.Text,
-            focusedContainerColor = if (selected) Color(0xFF513B37) else FnColors.FocusFill,
-            focusedContentColor = FnColors.Text,
-            pressedContainerColor = FnColors.FocusFill,
-            pressedContentColor = FnColors.Text,
+            containerColor = if (selected) FnColors.EmeraldSoft else SettingsControl,
+            contentColor = if (selected) FnColors.Emerald else FnColors.Text,
+            focusedContainerColor = if (selected) FnColors.Emerald else FnColors.FocusFill,
+            focusedContentColor = if (selected) FnColors.Background else FnColors.Text,
+            pressedContainerColor = FnColors.EmeraldDeep,
+            pressedContentColor = FnColors.Background,
         ),
         border = ButtonDefaults.border(
             border = Border(
-                BorderStroke(if (selected) 1.5.dp else 0.5.dp, if (selected) FnColors.Coral else Color(0xFF454B4D)),
+                BorderStroke(if (selected) 1.5.dp else 0.75.dp, if (selected) FnColors.Emerald else Color(0xFF454B4D)),
                 shape = shape,
             ),
-            focusedBorder = Border(BorderStroke(1.5.dp, FnColors.Coral), shape = shape),
-            pressedBorder = Border(BorderStroke(1.5.dp, FnColors.Coral), shape = shape),
+            focusedBorder = Border(BorderStroke(1.5.dp, FnColors.Emerald), shape = shape),
+            pressedBorder = Border(BorderStroke(1.5.dp, FnColors.Emerald), shape = shape),
         ),
-        contentPadding = PaddingValues(horizontal = 13.dp, vertical = 0.dp),
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
     ) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Text(label, fontSize = 12.sp, lineHeight = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+            Text(label, fontSize = 13.sp, lineHeight = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
         }
     }
 }
@@ -409,34 +468,34 @@ private fun SettingsActionButton(
     enabled: Boolean = true,
     leading: String? = null,
 ) {
-    val shape = RoundedCornerShape(18.dp)
+    val shape = RoundedCornerShape(19.dp)
     Button(
         onClick = onClick,
         enabled = enabled,
-        modifier = modifier.height(34.dp),
+        modifier = modifier.height(38.dp),
         shape = ButtonDefaults.shape(shape, shape, shape, shape, shape),
         scale = ButtonDefaults.scale(focusedScale = 1.025f),
         colors = ButtonDefaults.colors(
             containerColor = SettingsControl,
             contentColor = FnColors.Text,
-            focusedContainerColor = FnColors.Coral,
-            focusedContentColor = FnColors.Text,
-            pressedContainerColor = FnColors.Coral,
-            pressedContentColor = FnColors.Text,
+            focusedContainerColor = FnColors.Emerald,
+            focusedContentColor = FnColors.Background,
+            pressedContainerColor = FnColors.EmeraldDeep,
+            pressedContentColor = FnColors.Background,
             disabledContainerColor = Color(0xFF24282B),
             disabledContentColor = FnColors.Muted,
         ),
         border = ButtonDefaults.border(
-            border = Border(BorderStroke(0.5.dp, Color(0xFF454B4D)), shape = shape),
-            focusedBorder = Border(BorderStroke(1.5.dp, FnColors.Coral), shape = shape),
-            pressedBorder = Border(BorderStroke(1.5.dp, FnColors.Coral), shape = shape),
+            border = Border(BorderStroke(0.75.dp, Color(0xFF454B4D)), shape = shape),
+            focusedBorder = Border(BorderStroke(1.5.dp, FnColors.Emerald), shape = shape),
+            pressedBorder = Border(BorderStroke(1.5.dp, FnColors.Emerald), shape = shape),
         ),
         contentPadding = PaddingValues(0.dp),
     ) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (leading != null) Text(leading, fontSize = 16.sp, lineHeight = 16.sp)
-                Text(label, fontSize = 12.sp, lineHeight = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                Text(label, fontSize = 13.sp, lineHeight = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
             }
         }
     }
@@ -452,14 +511,14 @@ internal fun SettingsCheckbox(
     var focused by remember { mutableStateOf(false) }
     Row(
         modifier = modifier
-            .width(166.dp)
-            .height(34.dp)
+            .width(176.dp)
+            .height(38.dp)
             .onFocusChanged { focused = it.isFocused }
-            .background(SettingsControl, RoundedCornerShape(5.dp))
+            .background(SettingsControl, RoundedCornerShape(8.dp))
             .border(
-                if (focused) 1.5.dp else 0.5.dp,
-                if (focused) FnColors.Coral else Color(0xFF454B4D),
-                RoundedCornerShape(5.dp),
+                if (focused) 1.5.dp else 0.75.dp,
+                if (focused) FnColors.Emerald else Color(0xFF454B4D),
+                RoundedCornerShape(8.dp),
             )
             .toggleable(
                 value = selected,
@@ -467,22 +526,22 @@ internal fun SettingsCheckbox(
                 onValueChange = { onClick() },
             )
             .semantics { contentDescription = label }
-            .padding(horizontal = 10.dp),
+            .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(9.dp),
     ) {
         Box(
             Modifier
-                .size(16.dp)
-                .background(if (selected) FnColors.Warning else Color.Transparent, RoundedCornerShape(2.dp))
-                .border(1.5.dp, if (selected) FnColors.Warning else FnColors.Muted, RoundedCornerShape(2.dp)),
+                .size(18.dp)
+                .background(if (selected) FnColors.Emerald else Color.Transparent, RoundedCornerShape(4.dp))
+                .border(1.5.dp, if (selected) FnColors.Emerald else FnColors.Muted, RoundedCornerShape(4.dp)),
             contentAlignment = Alignment.Center,
         ) {
             if (selected) {
-                Text("✓", color = Color(0xFF17201E), fontSize = 12.sp, lineHeight = 12.sp, fontWeight = FontWeight.Bold)
+                Text("✓", color = FnColors.Background, fontSize = 12.sp, lineHeight = 12.sp, fontWeight = FontWeight.Bold)
             }
         }
-        Text(label, fontSize = 12.sp, lineHeight = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        Text(label, fontSize = 13.sp, lineHeight = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
     }
 }
 

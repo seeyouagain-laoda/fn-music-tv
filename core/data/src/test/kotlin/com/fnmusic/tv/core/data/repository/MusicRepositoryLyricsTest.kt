@@ -34,24 +34,29 @@ class MusicRepositoryLyricsTest {
         assertEquals("あな", syncedLyrics.lines.single().lyricText())
     }
 
-    @Test fun `online lyrics win while misses and failures fall back to first party`() = runBlocking {
-        val firstPartyCalls = AtomicInteger()
-        val firstParty = {
-            firstPartyCalls.incrementAndGet()
-            CurrentResourceResult.Ready(currentLyrics("first party"))
-        }
+    @Test fun `first party lyrics win while missing local lyrics fall back to online`() = runBlocking {
+        val onlineCalls = AtomicInteger()
+        val readyFirstParty = { CurrentResourceResult.Ready(currentLyrics("first party")) }
+        val absentFirstParty = { CurrentResourceResult.Absent }
 
-        val online = resolveLyricsWithFallback(true, { currentLyrics("online") }, firstParty)
-        assertEquals("online", (online as CurrentResourceResult.Ready).value.document.content)
-        assertEquals(0, firstPartyCalls.get())
+        val localHit = resolveLyricsWithFallback(true, {
+            onlineCalls.incrementAndGet()
+            currentLyrics("online")
+        }, readyFirstParty)
+        assertEquals("first party", (localHit as CurrentResourceResult.Ready).value.document.content)
+        assertEquals(0, onlineCalls.get())
 
-        val missing = resolveLyricsWithFallback(true, { null }, firstParty)
-        assertEquals("first party", (missing as CurrentResourceResult.Ready).value.document.content)
-        val failed = resolveLyricsWithFallback(true, { error("provider failed") }, firstParty)
-        assertEquals("first party", (failed as CurrentResourceResult.Ready).value.document.content)
-        val disabled = resolveLyricsWithFallback(false, { error("must not search") }, firstParty)
-        assertEquals("first party", (disabled as CurrentResourceResult.Ready).value.document.content)
-        assertEquals(3, firstPartyCalls.get())
+        val onlineFallback = resolveLyricsWithFallback(true, {
+            onlineCalls.incrementAndGet()
+            currentLyrics("online")
+        }, absentFirstParty)
+        assertEquals("online", (onlineFallback as CurrentResourceResult.Ready).value.document.content)
+
+        val failedFallback = resolveLyricsWithFallback(true, { error("provider failed") }, absentFirstParty)
+        assertEquals(CurrentResourceResult.Absent, failedFallback)
+
+        val disabled = resolveLyricsWithFallback(false, { error("must not search") }, absentFirstParty)
+        assertEquals(CurrentResourceResult.Absent, disabled)
     }
 
     @Test fun `lyrics fallback never swallows caller cancellation`() {
@@ -60,7 +65,7 @@ class MusicRepositoryLyricsTest {
                 resolveLyricsWithFallback(
                     onlineMatchingEnabled = true,
                     online = { throw CancellationException("track changed") },
-                    firstParty = { error("must not fall back") },
+                    firstParty = { CurrentResourceResult.Absent },
                 )
             }
         }

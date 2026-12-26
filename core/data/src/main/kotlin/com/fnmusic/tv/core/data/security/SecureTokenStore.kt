@@ -5,10 +5,12 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import java.security.KeyStore
+import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
@@ -57,7 +59,7 @@ internal interface TokenStore {
 
 internal class SecureTokenStore(context: Context) : TokenStore {
     private val preferences = context.getSharedPreferences("secure_session", Context.MODE_PRIVATE)
-    private val keyStore = KeyStore.getInstance(KEYSTORE).apply { load(null) }
+    private val keyStore = runCatching { KeyStore.getInstance(KEYSTORE).apply { load(null) } }.getOrNull()
 
     override fun read(): String? = decrypt(TOKEN, TOKEN_IV)
 
@@ -78,30 +80,27 @@ internal class SecureTokenStore(context: Context) : TokenStore {
         }
     }
 
-    private fun decrypt(valueKey: String, ivKey: String): String? = runCatching {
-        val encrypted = preferences.getString(valueKey, null) ?: return null
-        val iv = preferences.getString(ivKey, null) ?: return null
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(128, Base64.decode(iv, Base64.NO_WRAP)))
-        String(cipher.doFinal(Base64.decode(encrypted, Base64.NO_WRAP)), Charsets.UTF_8)
-    }.getOrNull()
+    private fun decrypt(valueKey: String, ivKey: String): String? =
+        (decryptResult(valueKey, ivKey) as? DecryptionResult.Ready)?.value
 
     private fun decryptResult(valueKey: String, ivKey: String): DecryptionResult {
         val encrypted = preferences.getString(valueKey, null)
         val iv = preferences.getString(ivKey, null)
         if (encrypted == null && iv == null) return DecryptionResult.Missing
         if (encrypted == null || iv == null) return DecryptionResult.Unreadable
-        return runCatching {
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(
-                Cipher.DECRYPT_MODE,
-                getOrCreateKey(),
-                GCMParameterSpec(128, Base64.decode(iv, Base64.NO_WRAP)),
-            )
-            DecryptionResult.Ready(
-                String(cipher.doFinal(Base64.decode(encrypted, Base64.NO_WRAP)), Charsets.UTF_8),
-            )
-        }.getOrDefault(DecryptionResult.Unreadable)
+        val cipherBytes = runCatching { Base64.decode(encrypted, Base64.NO_WRAP) }.getOrNull()
+            ?: return DecryptionResult.Unreadable
+        val ivBytes = runCatching { Base64.decode(iv, Base64.NO_WRAP) }.getOrNull()
+            ?: return DecryptionResult.Unreadable
+        for (key in candidateDecryptionKeys()) {
+            val plain = runCatching {
+                val cipher = Cipher.getInstance(TRANSFORMATION)
+                cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, ivBytes))
+                String(cipher.doFinal(cipherBytes), Charsets.UTF_8)
+            }.getOrNull()
+            if (plain != null) return DecryptionResult.Ready(plain)
+        }
+        return DecryptionResult.Unreadable
     }
 
     override fun write(token: String) = encrypt(TOKEN, TOKEN_IV, token)
@@ -114,14 +113,25 @@ internal class SecureTokenStore(context: Context) : TokenStore {
     }
 
     private fun encrypt(valueKey: String, ivKey: String, value: String) {
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
-        val encrypted = cipher.doFinal(value.toByteArray(Charsets.UTF_8))
+        val plainBytes = value.toByteArray(Charsets.UTF_8)
+        val (encrypted, iv) = runCatching {
+            val hwKey = getOrCreateHardwareKey()
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.ENCRYPT_MODE, hwKey)
+            cipher.doFinal(plainBytes) to cipher.iv
+        }.getOrElse {
+            // Android 9 (SDK 28) 部分设备硬件 Keymaster 生成或初始化失败时自动回退软件 AES-256 密钥（上游 Issue #16）
+            val swKey = getOrCreateSoftwareKey()
+            val ivBytes = ByteArray(12).also(SecureRandom()::nextBytes)
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.ENCRYPT_MODE, swKey, GCMParameterSpec(128, ivBytes))
+            cipher.doFinal(plainBytes) to ivBytes
+        }
         check(
             preferences.edit()
-            .putString(valueKey, Base64.encodeToString(encrypted, Base64.NO_WRAP))
-            .putString(ivKey, Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
-            .commit(),
+                .putString(valueKey, Base64.encodeToString(encrypted, Base64.NO_WRAP))
+                .putString(ivKey, Base64.encodeToString(iv, Base64.NO_WRAP))
+                .commit(),
         )
     }
 
@@ -137,8 +147,17 @@ internal class SecureTokenStore(context: Context) : TokenStore {
         check(preferences.edit().remove(SESSION).remove(SESSION_IV).commit())
     }
 
-    private fun getOrCreateKey(): SecretKey {
-        (keyStore.getKey(ALIAS, null) as? SecretKey)?.let { return it }
+    private fun candidateDecryptionKeys(): List<SecretKey> = buildList {
+        runCatching { keyStore?.getKey(ALIAS, null) as? SecretKey }.getOrNull()?.let(::add)
+        readSoftwareKeyOrNull()?.let(::add)
+        if (isEmpty()) {
+            runCatching { getOrCreateHardwareKey() }.getOrNull()?.let(::add)
+        }
+    }
+
+    private fun getOrCreateHardwareKey(): SecretKey {
+        val ks = checkNotNull(keyStore) { "AndroidKeyStore unavailable" }
+        (ks.getKey(ALIAS, null) as? SecretKey)?.let { return it }
         return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE).run {
             init(
                 KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
@@ -150,11 +169,30 @@ internal class SecureTokenStore(context: Context) : TokenStore {
         }
     }
 
+    private fun readSoftwareKeyOrNull(): SecretKey? {
+        val encoded = preferences.getString(FALLBACK_SW_KEY, null) ?: return null
+        val bytes = runCatching { Base64.decode(encoded, Base64.NO_WRAP) }.getOrNull() ?: return null
+        if (bytes.size != 32) return null
+        return SecretKeySpec(bytes, "AES")
+    }
+
+    private fun getOrCreateSoftwareKey(): SecretKey {
+        readSoftwareKeyOrNull()?.let { return it }
+        val raw = ByteArray(32).also(SecureRandom()::nextBytes)
+        check(
+            preferences.edit()
+                .putString(FALLBACK_SW_KEY, Base64.encodeToString(raw, Base64.NO_WRAP))
+                .commit(),
+        )
+        return SecretKeySpec(raw, "AES")
+    }
+
     private companion object {
         val JSON = Json { ignoreUnknownKeys = true }
         const val KEYSTORE = "AndroidKeyStore"
         const val ALIAS = "fn_music_tv_user_token"
         const val TRANSFORMATION = "AES/GCM/NoPadding"
+        const val FALLBACK_SW_KEY = "fallback_sw_aes_key_v1"
         const val TOKEN = "token"
         const val TOKEN_IV = "iv"
         const val ACCESS_CODE = "access_code"

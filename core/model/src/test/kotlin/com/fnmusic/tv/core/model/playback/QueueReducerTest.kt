@@ -51,11 +51,11 @@ class QueueReducerTest {
 
         assertEquals(
             listOf(
-                PlayMode.ListRepeat,
                 PlayMode.Shuffle,
                 PlayMode.SingleRepeat,
                 PlayMode.Sequence,
                 PlayMode.ListRepeat,
+                PlayMode.Shuffle,
             ),
             cycle,
         )

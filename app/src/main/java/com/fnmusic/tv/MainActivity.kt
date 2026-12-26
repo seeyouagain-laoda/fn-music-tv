@@ -39,6 +39,10 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         appContainer.updateCoordinator.onResumeFromSystem()
+        ScreenTimeoutController.syncSystemTimeout(
+            this,
+            appContainer.appPreferences.state.value.autoScreenOffTimeout,
+        )
     }
 
     override fun onStop() {

@@ -254,39 +254,50 @@ fun KaraokeLyricsView(
         }
     }
 
+    // 仅在换行或间奏状态切换时重算 FocusState，避免 60fps 每帧全表遍历与集合分配
+    val activeKey by remember(lyrics, effectiveEndTimes, haveDotsIntro) {
+        derivedStateOf {
+            val lines = lyrics.lines
+            if (lines.isEmpty()) return@derivedStateOf 0L
+            val time = currentTimeMs()
+            val first = findFocusLineIndex(lines, effectiveEndTimes, time)
+            val prevLine = lines.getOrNull(first - 1)
+            val curLine = lines.getOrNull(first)
+            val interlude = if (
+                prevLine != null && curLine != null &&
+                (curLine.start - prevLine.end > 5000) &&
+                time in prevLine.end..curLine.start
+            ) first else -1
+            val intro = if (haveDotsIntro && time in 0 until (firstLine?.start ?: 0)) 1L else 0L
+            ((first.toLong() + 1L) shl 20) or (((interlude + 1).toLong()) shl 1) or intro
+        }
+    }
+
     val lyricsFocusState by remember(lyrics, effectiveEndTimes, accompanimentToMainMap, haveDotsIntro) {
         derivedStateOf {
+            val packed = activeKey
+            val lines = lyrics.lines
+            if (lines.isEmpty()) return@derivedStateOf FocusState(0, emptyList(), null, false)
+            val first = ((packed ushr 20).toInt() - 1).coerceIn(0, lines.lastIndex)
+            val interludeRaw = (((packed ushr 1) and 0x7FFFFL).toInt() - 1)
+            val activeInterludeIndex = interludeRaw.takeIf { it >= 0 }
+            val activeIntro = (packed and 1L) == 1L
             val time = currentTimeMs()
-            val activeIndex = lyrics.lines.indices.find { idx ->
-                time >= lyrics.lines[idx].start && time < effectiveEndTimes[idx]
-            }
-
-            val first = if (activeIndex != null) {
-                activeIndex
-            } else {
-                val nextIdx = lyrics.lines.indexOfFirst { it.start > time }
-                if (nextIdx != -1) nextIdx else lyrics.lines.lastIndex
-            }
-
-            val base = lyrics.lines.indices.filter { index ->
-                time >= lyrics.lines[index].start && time < effectiveEndTimes[index]
-            }
-            val result = base.toMutableSet()
-            base.forEach { index ->
-                val line = lyrics.lines.getOrNull(index)
-                if (line is KaraokeLine && line is KaraokeLine.AccompanimentKaraokeLine) {
-                    accompanimentToMainMap[index]?.let { result.add(it) }
+            val scanStart = (first - 4).coerceAtLeast(0)
+            val scanEnd = (first + 4).coerceAtMost(lines.lastIndex)
+            val active = ArrayList<Int>(4)
+            for (idx in scanStart..scanEnd) {
+                if (time >= lines[idx].start && time < effectiveEndTimes[idx]) {
+                    active.add(idx)
+                    val line = lines[idx]
+                    if (line is KaraokeLine && line is KaraokeLine.AccompanimentKaraokeLine) {
+                        val mainIdx = accompanimentToMainMap[idx]
+                        if (mainIdx != null && mainIdx !in active) active.add(mainIdx)
+                    }
                 }
             }
-
-            val activeInterludeIndex = lyrics.lines.indices.find { index ->
-                val line = lyrics.lines[index]
-                val previousLine = lyrics.lines.getOrNull(index - 1)
-                previousLine != null && (line.start - previousLine.end > 5000) && time in previousLine.end..line.start
-            }
-            val activeIntro = haveDotsIntro && time in 0 until (firstLine?.start ?: 0)
-
-            FocusState(first, result.toList().sorted(), activeInterludeIndex, activeIntro)
+            if (active.size > 1) active.sort()
+            FocusState(first, active, activeInterludeIndex, activeIntro)
         }
     }
 
@@ -312,7 +323,7 @@ fun KaraokeLyricsView(
                     try {
                         scrollInCode.value = true
                         if (scrollOffset != null) {
-                            listState.scrollBy(scrollOffset.toFloat())
+                            listState.scrollBy(scrollOffset)
                         } else {
                             listState.animateScrollToItem(
                                 firstIndex,
@@ -333,25 +344,6 @@ fun KaraokeLyricsView(
                     state = listState,
                     modifier = modifier
                         .fillMaxSize()
-                        .graphicsLayer {
-                            compositingStrategy = CompositingStrategy.Offscreen
-                        }
-                        .drawWithCache {
-                            onDrawWithContent {
-                                drawContent()
-                                val topFade = 20.dp.toPx() / size.height
-                                val bottomFade = 100.dp.toPx() / size.height
-                                drawRect(
-                                    brush = Brush.verticalGradient(
-                                        0f to Color.Transparent,
-                                        topFade to Color.Black,
-                                        1f - bottomFade to Color.Black,
-                                        1f to Color.Transparent
-                                    ),
-                                    blendMode = BlendMode.DstIn
-                                )
-                            }
-                        }
                         .layout { measurable, constraints ->
                             val extraHeightPx = (keepAliveZone * 2).roundToPx()
 
@@ -508,4 +500,32 @@ fun KaraokeLyricsView(
             }
         }
     }
+}
+
+/** 二分查找当前时间命中或下一句歌词的索引（零对象分配）。 */
+private fun findFocusLineIndex(
+    lines: List<ISyncedLine>,
+    effectiveEndTimes: IntArray,
+    time: Int,
+): Int {
+    var lo = 0
+    var hi = lines.lastIndex
+    var nextIdx = -1
+    while (lo <= hi) {
+        val mid = (lo + hi) ushr 1
+        if (lines[mid].start <= time) {
+            lo = mid + 1
+        } else {
+            nextIdx = mid
+            hi = mid - 1
+        }
+    }
+    val candidate = (lo - 1).coerceAtLeast(0)
+    // 从 candidate 向前回溯最多 4 行，处理伴奏/重叠行
+    for (i in candidate downTo (candidate - 4).coerceAtLeast(0)) {
+        if (time >= lines[i].start && time < effectiveEndTimes[i]) {
+            return i
+        }
+    }
+    return if (nextIdx != -1) nextIdx else lines.lastIndex
 }

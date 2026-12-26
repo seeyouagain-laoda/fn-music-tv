@@ -86,6 +86,15 @@ class TrimMusicApi(
     suspend fun favoriteTracks(page: Int, size: Int = 50): PageListDto<TrackDto> =
         get("favorite-track/list", "page" to page, "size" to size, "sort" to "favoriteAt,desc")
 
+    suspend fun searchTracks(keyword: String, page: Int, size: Int = 50): SortedPageListDto<TrackDto> =
+        get("search/track", "q" to keyword, "page" to page, "size" to size, "sort" to "createdAt,desc")
+
+    suspend fun searchArtists(keyword: String, page: Int, size: Int = 24): PageListDto<ArtistDto> =
+        get("search/artist", "q" to keyword, "page" to page, "size" to size, "sort" to "createdAt,desc")
+
+    suspend fun searchAlbums(keyword: String, page: Int, size: Int = 24): PageListDto<AlbumDto> =
+        get("search/album", "q" to keyword, "page" to page, "size" to size, "sort" to "createdAt,desc")
+
     suspend fun createFavorite(trackGuid: String) {
         postUnit("favorite-track/create", FavoriteTrackRequest(trackGuid))
     }
@@ -265,6 +274,9 @@ class TrimMusicApi(
         private const val MAX_RELAY_REDIRECTS = 5
 
         fun client(): OkHttpClient = OkHttpClient.Builder()
+            .connectTimeout(6, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+            .writeTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
             .followRedirects(false)
             .followSslRedirects(false)
             .retryOnConnectionFailure(false)

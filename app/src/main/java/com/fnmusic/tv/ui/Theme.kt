@@ -9,21 +9,28 @@ import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.darkColorScheme
 
 object FnColors {
-    val Background = Color(0xFF101214)
-    val Surface = Color(0xFF171A1E)
-    val Text = Color(0xFFF4F2EC)
-    val Muted = Color(0xFFA9ADB4)
-    val Coral = Color(0xFFFF7657)
-    val FocusFill = lerp(Coral, Surface, 0.42f)
-    val Teal = Color(0xFF55C5A5)
+    val Background = Color(0xFF0C0F12)
+    val Surface = Color(0xFF161B20)
+    val SurfaceElevated = Color(0xFF1D242B)
+    val Text = Color(0xFFF5F7FA)
+    val Muted = Color(0xFF94A0AC)
+    // QQ 音乐标志性翡翠绿为主强调色
+    val Emerald = Color(0xFF1ED760)
+    val EmeraldDeep = Color(0xFF159E47)
+    val EmeraldSoft = Color(0xFF153422)
+    val Coral = Color(0xFFFF5C6C)
+    val FocusFill = lerp(Emerald, Surface, 0.72f)
+    val Teal = Color(0xFF42C9A2)
     val Warning = Color(0xFFE8C36A)
+    val Divider = Color(0x1FFFFFFF)
+    val CardBorder = Color(0x1AFFFFFF)
 }
 
 @Composable
 fun FnMusicTheme(content: @Composable () -> Unit) {
     MaterialTheme(
         colorScheme = darkColorScheme(
-            primary = FnColors.Coral,
+            primary = FnColors.Emerald,
             secondary = FnColors.Teal,
             background = FnColors.Background,
             surface = FnColors.Surface,

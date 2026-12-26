@@ -5,6 +5,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.fnmusic.tv.core.data.local.AppDatabase
 import com.fnmusic.tv.core.data.local.LocalStore
 import com.fnmusic.tv.core.model.PlayerStyle
+import com.fnmusic.tv.core.model.preferences.AutoScreenOffTimeout
 import com.fnmusic.tv.core.model.preferences.CacheBudget
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -68,5 +69,35 @@ class AppPreferencesTest {
             context.getSharedPreferences("app_preferences", Context.MODE_PRIVATE)
                 .getBoolean("online_lyrics_matching", true),
         )
+    }
+
+    @Test fun `auto screen off timeout defaults to five minutes and persists across namespace bind`() = runBlocking {
+        val preferences = AppPreferences(context, localStore)
+        assertEquals(AutoScreenOffTimeout.FiveMinutes, preferences.state.value.autoScreenOffTimeout)
+
+        preferences.setAutoScreenOffTimeout(AutoScreenOffTimeout.TwoMinutes)
+        assertEquals(AutoScreenOffTimeout.TwoMinutes, preferences.state.value.autoScreenOffTimeout)
+
+        localStore.saveSettings("server:user", PlayerStyle.Poster.name, CacheBudget.Default.name)
+        preferences.bindNamespace("server:user")
+        assertEquals(AutoScreenOffTimeout.TwoMinutes, preferences.state.value.autoScreenOffTimeout)
+    }
+
+    @Test fun `auto play on launch and search history persist across instances`() = runBlocking {
+        val preferences = AppPreferences(context, localStore)
+        assertFalse(preferences.state.value.autoPlayOnLaunch)
+
+        preferences.setAutoPlayOnLaunch(true)
+        preferences.recordSearchKeyword("卦者灵风")
+        preferences.recordSearchKeyword("周杰伦")
+        preferences.recordSearchKeyword("卦者灵风")
+
+        val reloaded = AppPreferences(context, localStore)
+        reloaded.bindNamespace("server:user")
+        assertTrue(reloaded.state.value.autoPlayOnLaunch)
+        assertEquals(listOf("卦者灵风", "周杰伦"), reloaded.searchHistory.value)
+
+        reloaded.clearSearchHistory()
+        assertTrue(reloaded.searchHistory.value.isEmpty())
     }
 }

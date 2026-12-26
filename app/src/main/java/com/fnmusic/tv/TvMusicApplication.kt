@@ -40,6 +40,7 @@ internal class AppContainer(private val application: Application) : AppUiDepende
         application,
         LocalPlaybackSessionStore(localStore),
         RepositoryPlaybackContentSource(musicRepository),
+        autoPlayOnLaunch = { appPreferences.state.value.autoPlayOnLaunch },
     )
     override val nowPlayingPresenter = NowPlayingPresenter(
         playbackController,

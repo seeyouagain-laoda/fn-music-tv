@@ -5,6 +5,8 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
@@ -40,35 +42,35 @@ internal fun Button(
     )
 }
 
-private fun Modifier.touchCompatibleClick(enabled: Boolean, onClick: () -> Unit): Modifier =
-    if (!enabled) {
-        this
-    } else {
-        pointerInput(enabled, onClick) {
-            awaitEachGesture {
-                val down = awaitFirstDown(
-                    requireUnconsumed = false,
-                    pass = PointerEventPass.Initial,
-                )
-                val pointerId = down.id
-                val downPosition = down.position
-                var moved = false
+@Composable
+private fun Modifier.touchCompatibleClick(enabled: Boolean, onClick: () -> Unit): Modifier {
+    if (!enabled) return this
+    val currentOnClick by rememberUpdatedState(onClick)
+    return pointerInput(enabled) {
+        awaitEachGesture {
+            val down = awaitFirstDown(
+                requireUnconsumed = false,
+                pass = PointerEventPass.Initial,
+            )
+            val pointerId = down.id
+            val downPosition = down.position
+            var moved = false
 
-                while (true) {
-                    val event = awaitPointerEvent(PointerEventPass.Initial)
-                    val change = event.changes.firstOrNull { it.id == pointerId } ?: break
-                    if ((change.position - downPosition).getDistance() > viewConfiguration.touchSlop) {
-                        moved = true
-                    }
-                    if (!change.pressed && change.previousPressed) {
-                        if (!moved) {
-                            change.consume()
-                            onClick()
-                        }
-                        break
-                    }
-                    if (!change.pressed) break
+            while (true) {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                if ((change.position - downPosition).getDistance() > viewConfiguration.touchSlop) {
+                    moved = true
                 }
+                if (!change.pressed && change.previousPressed) {
+                    if (!moved) {
+                        change.consume()
+                        currentOnClick()
+                    }
+                    break
+                }
+                if (!change.pressed) break
             }
         }
     }
+}
