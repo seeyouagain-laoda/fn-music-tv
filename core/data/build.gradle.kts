@@ -95,9 +95,12 @@ val generateFnConnectPayload by tasks.registering {
     }
 }
 
+val allowWithoutFnConnect = providers.gradleProperty("allowWithoutFnConnect").orNull?.toBoolean() == true
+
 val verifyFnConnectReleaseConfiguration by tasks.registering {
     description = "Verifies release connection configuration."
     doLast {
+        if (allowWithoutFnConnect) return@doLast
         check(!fnConnectAuthxPrefix.orNull.isNullOrEmpty() && !fnConnectApiKey.orNull.isNullOrEmpty()) {
             "Release connection configuration is missing."
         }

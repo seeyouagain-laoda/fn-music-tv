@@ -69,7 +69,8 @@ android {
     productFlavors {
         create("sideload") {
             dimension = "distribution"
-            buildConfigField("boolean", "SELF_UPDATE_ENABLED", "true")
+            val selfUpdateEnabled = updateManifestUrl.isNotBlank()
+            buildConfigField("boolean", "SELF_UPDATE_ENABLED", selfUpdateEnabled.toString())
             buildConfigField("String", "UPDATE_MANIFEST_URL", updateManifestUrl.asBuildConfigString())
         }
         create("store") {
@@ -145,10 +146,13 @@ val verifyReleaseSigning by tasks.registering {
     }
 }
 
+val allowWithoutUpdateManifest = providers.gradleProperty("allowWithoutUpdateManifest").orNull?.toBoolean() == true
+
 val verifySideloadUpdateConfiguration by tasks.registering {
     group = "verification"
     description = "Verifies the sideload release update manifest URL."
     doLast {
+        if (allowWithoutUpdateManifest && updateManifestUrl.isBlank()) return@doLast
         val parsed = runCatching { URI(updateManifestUrl) }.getOrNull()
         check(
             parsed?.scheme.equals("https", ignoreCase = true) &&

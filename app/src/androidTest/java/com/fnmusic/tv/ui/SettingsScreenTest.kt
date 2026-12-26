@@ -43,8 +43,8 @@ class SettingsScreenTest {
             "256 MB",
             "关于",
             "回声台",
-            "Tag mig hånden",
-            "github.com/QiaoKes/fn-music-tv",
+            "Tag mig hånden (GPL-3.0)",
+            "github.com/seeyouagain-laoda/fn-music-tv",
         ).forEach { label ->
             compose.onNodeWithText(label).assertIsDisplayed()
         }

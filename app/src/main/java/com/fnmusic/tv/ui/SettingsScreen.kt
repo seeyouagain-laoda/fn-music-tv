@@ -347,8 +347,8 @@ internal fun SettingsScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     AboutValue("版本", "${BuildConfig.VERSION_NAME}（${BuildConfig.VERSION_CODE}）")
-                    AboutValue("作者", "Tag mig hånden")
-                    AboutValue("GitHub", "github.com/QiaoKes/fn-music-tv")
+                    AboutValue("原作者", "Tag mig hånden (GPL-3.0)")
+                    AboutValue("GitHub", "github.com/seeyouagain-laoda/fn-music-tv")
                 }
                 if (container.updateController.enabled) {
                     AboutDivider()
